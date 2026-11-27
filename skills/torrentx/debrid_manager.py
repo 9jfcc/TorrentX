@@ -835,9 +835,11 @@ def select_best_movie_release(streams, allow_upscale=False, expected_title=None,
         has_dv_hdr = any(w in comb for w in ["dv", "dovi", "dolby vision", "hdr10+", "hdr10", "hdr"])
         has_arabic_flag = "🇸🇦" in comb or bool(re.search(r"\b(arabic|ara)\b", comb))
 
-        if is_remux and res == "4K" and 0 < size_gb < 22.0:
+        # Size sanity for fake "Remux" labels (an episode is ~1/3 of a film: 45-60 min)
+        min_4k_remux, min_1080_remux = (6.0, 2.5) if is_series else (22.0, 10.0)
+        if is_remux and res == "4K" and 0 < size_gb < min_4k_remux:
             is_remux = False
-        if is_remux and res == "1080p" and 0 < size_gb < 10.0:
+        if is_remux and res == "1080p" and 0 < size_gb < min_1080_remux:
             is_remux = False
 
         parsed.append({
@@ -1009,96 +1011,10 @@ def fast_download_movie(query_or_imdb, output_dir=None, year=None):
     direct_cdn_url = dl_res.get("direct_url") or dl_target
     target_video_path = dl_res.get("target_path") or os.path.join(output_dir, best["title"])
 
-    import subtitle_manager
-
     sub_output_dir = os.path.join(output_dir, "Subtitles")
-    os.makedirs(sub_output_dir, exist_ok=True)
-    v_stem = os.path.splitext(os.path.basename(target_video_path))[0]
-
-    def _run_embedded_check():
-        if direct_cdn_url and direct_cdn_url.startswith("http"):
-            return subtitle_manager.check_embedded_arabic_sub(direct_cdn_url, timeout=10)
-        return {"has_embedded_arabic": False, "arabic_tracks": []}
-
-    def _run_sub_fetch():
-        return subtitle_manager.smart_fetch_subtitles(
-            query=canonical_title,
-            imdb_id=imdb_id,
-            output_dir=sub_output_dir,
-            video_filename=os.path.basename(target_video_path),
-            release_type=best.get("release_type")
-        )
-
-    with ThreadPoolExecutor(max_workers=2) as pool:
-        fut_emb = pool.submit(_run_embedded_check)
-        fut_sub = pool.submit(_run_sub_fetch)
-        embedded_check = fut_emb.result()
-        sub_fetch = fut_sub.result()
-
-    subtitle_report = {}
-    if embedded_check.get("has_embedded_arabic"):
-        for item in sub_fetch.get("downloaded", []):
-            fp = item.get("file_path")
-            if fp and os.path.exists(fp):
-                try:
-                    os.remove(fp)
-                except Exception:
-                    pass
-        for extra in [f"{v_stem}.srt", f"{v_stem}.ar.srt"]:
-            ep = os.path.join(sub_output_dir, extra)
-            if os.path.exists(ep):
-                try:
-                    os.remove(ep)
-                except Exception:
-                    pass
-        try:
-            if os.path.isdir(sub_output_dir) and not os.listdir(sub_output_dir):
-                os.rmdir(sub_output_dir)
-        except Exception:
-            pass
-        subtitle_report = {
-            "status": "embedded_arabic_found",
-            "has_embedded_arabic": True,
-            "embedded_tracks": embedded_check.get("arabic_tracks", []),
-            "message": "الفلم يحتوي مسبقاً على ترجمة عربية رسمية مدمجة داخل ملف الفيديو (لا حاجة لتحميل ترجمة خارجية)."
-        }
-    else:
-        downloaded_subs = sub_fetch.get("downloaded", [])
-
-        watcher_launched = False
-        if downloaded_subs and target_video_path:
-            manifest_path = os.path.join(sub_output_dir, f".{os.path.basename(target_video_path)}.manifest.json")
-            try:
-                with open(manifest_path, "w", encoding="utf-8") as mf:
-                    json.dump(downloaded_subs, mf, ensure_ascii=False, indent=2)
-                sub_mgr_py = os.path.join(SKILL_DIR, "subtitle_manager.py")
-                watch_cmd = [sys.executable, sub_mgr_py, "watch-and-sync", target_video_path, manifest_path]
-                if sys.platform == "win32":
-                    watcher_launched = _launch_detached_win32(watch_cmd, hidden=True)
-                    if not watcher_launched:
-                        CREATE_NO_WINDOW = 0x08000000
-                        DETACHED_PROCESS = 0x00000008
-                        subprocess.Popen(watch_cmd, creationflags=CREATE_NO_WINDOW | DETACHED_PROCESS, close_fds=True)
-                        watcher_launched = True
-                else:
-                    subprocess.Popen(watch_cmd, start_new_session=True, stdout=subprocess.DEVNULL, stderr=subprocess.DEVNULL)
-                    watcher_launched = True
-            except Exception:
-                pass
-
-        subtitle_report = {
-            "status": "external_subtitles_fetched",
-            "has_embedded_arabic": False,
-            "sources_used": ["SubSource", "SubDL"],
-            "opensubtitles_used": False,
-            "subtitles_dir": sub_output_dir,
-            "total_downloaded": sub_fetch.get("total_downloaded", 0),
-            "platforms_count": sub_fetch.get("platforms_count", 0),
-            "translators_count": sub_fetch.get("translators_count", 0),
-            "downloaded_subtitles": downloaded_subs,
-            "alass_auto_sync_scheduled": watcher_launched,
-            "message": f"تم تحميل {sub_fetch.get('platforms_count', 0)} ترجمات منصات رسمية و {sub_fetch.get('translators_count', 0)} ترجمات مترجمين/فرق (بدون تكرار)، وتفعيل المزامنة التلقائية عبر alass فور اكتمال التحميل."
-        }
+    subtitle_report = _prepare_subtitles_and_watch(
+        canonical_title, imdb_id, direct_cdn_url, target_video_path, sub_output_dir,
+        release_type=best.get("release_type"))
 
     total_elapsed = round(time.time() - t0, 2)
     drive_info = get_drive_info_for_path(output_dir)
@@ -1141,6 +1057,280 @@ def fast_download_movie(query_or_imdb, output_dir=None, year=None):
             }
             for a in top_alternatives[1:5]
         ]
+    }
+
+
+
+def _prepare_subtitles_and_watch(canonical_title, imdb_id, direct_cdn_url, target_video_path, sub_output_dir,
+                                 release_type=None, season=None, episode=None):
+    """
+    Shared by fast-movie / fast-series: checks the CDN file for embedded Arabic, fetches SubSource/SubDL
+    subtitles in parallel, then launches the detached watcher that syncs + verifies + muxes once Aria2 finishes
+    (also when nothing was found yet: the watcher re-searches and syncs on the movie audio).
+    """
+    import subtitle_manager
+    os.makedirs(sub_output_dir, exist_ok=True)
+    v_stem = os.path.splitext(os.path.basename(target_video_path))[0]
+
+    def _run_embedded_check():
+        if direct_cdn_url and str(direct_cdn_url).startswith("http"):
+            return subtitle_manager.check_embedded_arabic_sub(direct_cdn_url, timeout=10)
+        return {"has_embedded_arabic": False, "arabic_tracks": []}
+
+    def _run_sub_fetch():
+        try:
+            return subtitle_manager.smart_fetch_subtitles(
+                query=canonical_title, imdb_id=imdb_id, output_dir=sub_output_dir,
+                video_filename=os.path.basename(target_video_path), release_type=release_type,
+                season=season, episode=episode)
+        except Exception as e:
+            return {"downloaded": [], "message": str(e)}
+
+    with ThreadPoolExecutor(max_workers=2) as pool:
+        fut_emb = pool.submit(_run_embedded_check)
+        fut_sub = pool.submit(_run_sub_fetch)
+        embedded_check = fut_emb.result()
+        sub_fetch = fut_sub.result()
+
+    if embedded_check.get("has_embedded_arabic"):
+        for item in sub_fetch.get("downloaded", []):
+            fp = item.get("file_path")
+            if fp and os.path.exists(fp):
+                try:
+                    os.remove(fp)
+                except Exception:
+                    pass
+        for extra in [f"{v_stem}.srt", f"{v_stem}.ar.srt"]:
+            ep = os.path.join(sub_output_dir, extra)
+            if os.path.exists(ep):
+                try:
+                    os.remove(ep)
+                except Exception:
+                    pass
+        try:
+            if os.path.isdir(sub_output_dir) and not os.listdir(sub_output_dir):
+                os.rmdir(sub_output_dir)
+        except Exception:
+            pass
+        return {
+            "status": "embedded_arabic_found",
+            "has_embedded_arabic": True,
+            "embedded_tracks": embedded_check.get("arabic_tracks", []),
+            "message": "الملف يحتوي مسبقاً على ترجمة عربية رسمية مدمجة (لا حاجة لترجمة خارجية)."
+        }
+
+    downloaded_subs = sub_fetch.get("downloaded", [])
+    watcher_launched = False
+    if target_video_path:
+        manifest_path = os.path.join(sub_output_dir, f".{os.path.basename(target_video_path)}.manifest.json")
+        try:
+            with open(manifest_path, "w", encoding="utf-8") as mf:
+                json.dump(downloaded_subs, mf, ensure_ascii=False, indent=2)
+            sub_mgr_py = os.path.join(SKILL_DIR, "subtitle_manager.py")
+            watch_cmd = [sys.executable, sub_mgr_py, "watch-and-sync", target_video_path, manifest_path]
+            if sys.platform == "win32":
+                watcher_launched = _launch_detached_win32(watch_cmd, hidden=True)
+                if not watcher_launched:
+                    CREATE_NO_WINDOW = 0x08000000
+                    DETACHED_PROCESS = 0x00000008
+                    subprocess.Popen(watch_cmd, creationflags=CREATE_NO_WINDOW | DETACHED_PROCESS, close_fds=True)
+                    watcher_launched = True
+            else:
+                subprocess.Popen(watch_cmd, start_new_session=True, stdout=subprocess.DEVNULL, stderr=subprocess.DEVNULL)
+                watcher_launched = True
+        except Exception:
+            pass
+
+    return {
+        "status": "external_subtitles_fetched" if downloaded_subs else "subtitles_pending_after_download",
+        "has_embedded_arabic": False,
+        "sources_used": ["SubSource", "SubDL"],
+        "opensubtitles_used": False,
+        "subtitles_dir": sub_output_dir,
+        "total_downloaded": sub_fetch.get("total_downloaded", 0),
+        "platforms_count": sub_fetch.get("platforms_count", 0),
+        "translators_count": sub_fetch.get("translators_count", 0),
+        "downloaded_subtitles": downloaded_subs,
+        "alass_auto_sync_scheduled": watcher_launched,
+        "message": (
+            f"تم تحميل {sub_fetch.get('platforms_count', 0)} ترجمات منصات رسمية و {sub_fetch.get('translators_count', 0)} ترجمات مترجمين/فرق (بدون تكرار)، "
+            "وستتم مزامنتها والتحقق منها ودمجها تلقائياً فور اكتمال التحميل."
+            if downloaded_subs else
+            "لم تتوفر ترجمة الآن؛ بعد اكتمال التحميل سيُفحص الملف ويُعاد البحث ثم تُزامن الترجمة على الصوت وتُدمج تلقائياً."
+        )
+    }
+
+
+# ==============================================================================
+# FAST SERIES DOWNLOAD (episode / range / full season) — same quality rules as fast-movie
+# ==============================================================================
+def _tmdb_aired_episodes(imdb_id, season):
+    """Returns the aired episode numbers of a season from TMDB (empty list on failure)."""
+    tmdb_key = "8476a7ab80ad76f0936744df0430e67c"
+    try:
+        url = f"https://api.themoviedb.org/3/find/{imdb_id}?api_key={tmdb_key}&external_source=imdb_id"
+        with urllib.request.urlopen(urllib.request.Request(url, headers={"User-Agent": "Mozilla/5.0"}), timeout=6) as resp:
+            tvs = json.loads(resp.read().decode("utf-8")).get("tv_results", [])
+        if not tvs:
+            return []
+        url = f"https://api.themoviedb.org/3/tv/{tvs[0]['id']}/season/{int(season)}?api_key={tmdb_key}"
+        with urllib.request.urlopen(urllib.request.Request(url, headers={"User-Agent": "Mozilla/5.0"}), timeout=6) as resp:
+            eps = json.loads(resp.read().decode("utf-8")).get("episodes", [])
+        today = time.strftime("%Y-%m-%d")
+        return sorted(int(e["episode_number"]) for e in eps if e.get("air_date") and e["air_date"] <= today)
+    except Exception:
+        return []
+
+
+def _parse_episode_spec(spec, imdb_id, season):
+    """'5' -> [5], '3-7' -> [3..7], '1,4,6' -> [1,4,6], None/'all' -> every aired episode (TMDB)."""
+    spec = (str(spec).strip().lower() if spec is not None else "all")
+    if spec in ("", "all", "season", "full", "كامل", "الكل"):
+        return _tmdb_aired_episodes(imdb_id, season), True
+    eps = set()
+    for part in re.split(r"[,\s]+", spec):
+        m = re.match(r"^e?(\d{1,3})(?:-e?(\d{1,3}))?$", part)
+        if m:
+            a = int(m.group(1))
+            b = int(m.group(2)) if m.group(2) else a
+            eps.update(range(min(a, b), max(a, b) + 1))
+    eps = sorted(eps)
+    return eps, len(eps) > 1
+
+
+def _launch_aria2_batch(items, output_dir):
+    """One Aria2 process for many files (3 in parallel). items: [{"url":..., "file_name":...}]."""
+    cfg = load_config()
+    os.makedirs(output_dir, exist_ok=True)
+    list_path = os.path.join(output_dir, f".torrentx_batch_{int(time.time())}.txt")
+    with open(list_path, "w", encoding="utf-8") as f:
+        for it in items:
+            f.write(f"{it['url']}\n  out={it['file_name']}\n  dir={output_dir}\n")
+    any_torbox = any(("tb-cdn" in it["url"] or "torbox" in it["url"]) for it in items)
+    conn = "1" if any_torbox else "16"
+    cmd = [shutil.which("aria2c") or "aria2c", "-s", conn, "-x", conn, "-k", "1M", "-j", "3", "-c",
+           "--retry-wait=2", "--max-tries=5", f"--max-download-limit={cfg.get('max_download_limit', '0')}",
+           "--file-allocation=none", "--auto-file-renaming=false", "-i", list_path]
+    launched = _launch_detached_win32(cmd, hidden=False)
+    if not launched:
+        try:
+            if sys.platform == "win32":
+                subprocess.Popen(cmd, creationflags=0x08000000 | 0x00000008, close_fds=True)
+            else:
+                subprocess.Popen(cmd, start_new_session=True, stdout=subprocess.DEVNULL, stderr=subprocess.DEVNULL)
+        except Exception as e:
+            return {"error": True, "message": f"Failed to launch Aria2: {e}"}
+    return {"success": True, "list_path": list_path}
+
+
+def fast_download_series(query_or_imdb, season, episodes=None, output_dir=None, year=None):
+    """
+    Downloads one episode, a range, or a whole season with the same anti-upscale quality rules as fast-movie.
+    Every episode gets its own Arabic subtitle search + verified auto-sync + MKV mux after its download finishes.
+    """
+    t0 = time.time()
+    imdb_id, canonical_title, release_year = resolve_series_identity(query_or_imdb, year=year)
+    if not imdb_id:
+        return {"error": True, "message": f"لم يتم العثور على المسلسل '{query_or_imdb}'."}
+    season = int(season)
+    ep_list, is_multi = _parse_episode_spec(episodes, imdb_id, season)
+    if not ep_list:
+        return {"error": True, "imdb_id": imdb_id, "title": canonical_title,
+                "message": f"لم أستطع تحديد حلقات الموسم {season} (حدد رقم الحلقة أو المدى مثل 1-8)."}
+
+    def _pick(ep):
+        streams = fetch_torrentio_series_streams(imdb_id, season, ep)
+        if not streams:
+            return ep, None, "لا توجد روابط"
+        best, _ = select_best_movie_release(streams, expected_title=canonical_title, expected_year=release_year, is_series=True)
+        if not best or not best.get("direct_url"):
+            return ep, None, "لا توجد نسخة مخزنة مطابقة للمعايير"
+        return ep, best, None
+
+    with ThreadPoolExecutor(max_workers=min(6, len(ep_list))) as pool:
+        picks = list(pool.map(_pick, ep_list))
+
+    chosen = [(ep, best) for ep, best, err in picks if best]
+    failed = [{"episode": ep, "message": err} for ep, best, err in picks if not best]
+    if not chosen:
+        return {"error": True, "imdb_id": imdb_id, "title": canonical_title, "season": season,
+                "message": "لم يتم العثور على روابط للحلقات المطلوبة.", "failed_episodes": failed}
+
+    total_gb = round(sum(float(b.get("size_gb") or 0.0) for _, b in chosen), 2)
+    if not output_dir:
+        output_dir = get_media_output_dir(media_type="series", title=canonical_title, year=release_year, season=season,
+                                          is_full_series_or_season=is_multi, required_gb=total_gb,
+                                          reserve_key=f"{canonical_title} S{season:02d}")
+    os.makedirs(output_dir, exist_ok=True)
+
+    dangerous = (".exe", ".msi", ".bat", ".cmd", ".scr", ".vbs", ".js", ".ps1", ".lnk", ".dll", ".zip", ".rar", ".7z", ".iso")
+    safe_show = re.sub(r'[\r\n"&|<>\^%`$;*?\\/:]', '_', canonical_title).strip().replace(" ", ".")
+    jobs = []
+
+    def _resolve(pair):
+        ep, best = pair
+        url = unwrap_debrid_redirect(best["direct_url"])
+        if urllib.parse.urlparse(url).path.lower().endswith(dangerous):
+            return None
+        fname = re.sub(r'[\r\n"&|<>\^%`$;*?\\/:]', '_', os.path.basename(best["title"])).strip()
+        if not fname.lower().endswith((".mkv", ".mp4", ".avi", ".ts", ".m2ts")):
+            fname += ".mkv"
+        m = re.search(r"s(\d{1,2})[ ._-]*e(\d{1,3})", fname, re.I)
+        if not m or int(m.group(1)) != season or int(m.group(2)) != ep:
+            fname = f"{safe_show}.S{season:02d}E{ep:02d}.{fname}"  # make the episode explicit for subtitle matching
+        return {"episode": ep, "best": best, "url": url, "file_name": fname}
+
+    with ThreadPoolExecutor(max_workers=min(6, len(chosen))) as pool:
+        jobs = [j for j in pool.map(_resolve, chosen) if j]
+    if not jobs:
+        return {"error": True, "message": "كل الروابط المختارة مرفوضة لأسباب أمان."}
+
+    batch = _launch_aria2_batch([{"url": j["url"], "file_name": j["file_name"]} for j in jobs], output_dir)
+    if batch.get("error"):
+        return {"error": True, "imdb_id": imdb_id, "title": canonical_title, "message": batch["message"]}
+    started_in = round(time.time() - t0, 2)
+
+    sub_output_dir = os.path.join(output_dir, "Subtitles")
+
+    def _subs(job):
+        target = os.path.join(output_dir, job["file_name"])
+        return _prepare_subtitles_and_watch(canonical_title, imdb_id, job["url"], target, sub_output_dir,
+                                            release_type=job["best"].get("release_type"), season=season, episode=job["episode"])
+
+    with ThreadPoolExecutor(max_workers=min(4, len(jobs))) as pool:
+        sub_reports = list(pool.map(_subs, jobs))
+
+    drive_info = get_drive_info_for_path(output_dir)
+    episodes_out = []
+    for job, rep in zip(jobs, sub_reports):
+        b = job["best"]
+        episodes_out.append({
+            "episode": job["episode"],
+            "tag": f"S{season:02d}E{job['episode']:02d}",
+            "filename": job["file_name"],
+            "quality_tier": b.get("tier_label"),
+            "size_gb": f"{b.get('size_gb')} GB",
+            "is_cached": b.get("is_cached"),
+            "target_video_path": os.path.join(output_dir, job["file_name"]),
+            "subtitles": {k: rep.get(k) for k in ("status", "has_embedded_arabic", "platforms_count", "translators_count",
+                                                   "alass_auto_sync_scheduled", "message")},
+        })
+    return {
+        "success": True,
+        "series": {"title": canonical_title, "year": release_year, "imdb_id": imdb_id, "season": season},
+        "episodes": sorted(episodes_out, key=lambda e: e["episode"]),
+        "failed_episodes": failed,
+        "download": {
+            "downloader": "Aria2 (batch)",
+            "episodes_count": len(jobs),
+            "total_size_gb": total_gb,
+            "download_started_in_seconds": started_in,
+            "total_pipeline_seconds": round(time.time() - t0, 2),
+            "selected_drive": drive_info["drive"],
+            "drive_free_gb": drive_info["free_gb"],
+            "output_dir": output_dir,
+            "location_message": f"تم اختيار القرص {drive_info['drive']} (مساحة حرة {drive_info['free_gb']} GB) — مسار الحفظ: {output_dir}",
+        },
     }
 
 
@@ -2705,6 +2895,7 @@ if __name__ == "__main__":
     if len(sys.argv) < 2:
         print("Usage:")
         print("  python debrid_manager.py fast-movie <title_or_imdb> [output_dir] [year]")
+        print("  python debrid_manager.py fast-series <title_or_imdb> <season> [episode|3-7|1,4,6|all] [output_dir] [year]")
         print("  python debrid_manager.py search-movie <title_or_imdb> [year]")
         print("  python debrid_manager.py download <url> [aria2|idm|qbit] [out_dir] [filename]")
         print("  python debrid_manager.py probe <url_or_path>")
@@ -2737,6 +2928,12 @@ if __name__ == "__main__":
         yr = sys.argv[6] if len(sys.argv) > 6 and sys.argv[6] != "none" else None
         res = stream_series_episode(q, sea, ep, player=plr, year=yr)
         print(json.dumps(res, indent=2, ensure_ascii=False))
+
+    elif action == "fast-series" and len(sys.argv) >= 4:
+        eps_arg = sys.argv[4] if len(sys.argv) > 4 and sys.argv[4] != "none" else None
+        out_d = sys.argv[5] if len(sys.argv) > 5 and sys.argv[5] != "none" else None
+        yr = sys.argv[6] if len(sys.argv) > 6 else None
+        print(json.dumps(fast_download_series(sys.argv[2], sys.argv[3], eps_arg, output_dir=out_d, year=yr), indent=2, ensure_ascii=False))
 
     elif action == "fast-movie" and len(sys.argv) >= 3:
         q = sys.argv[2]

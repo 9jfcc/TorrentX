@@ -1,4 +1,4 @@
-﻿# -*- coding: utf-8 -*-
+# -*- coding: utf-8 -*-
 import os
 import sys
 import json
@@ -15,6 +15,7 @@ import zipfile
 import io
 import subprocess
 import shutil
+import tempfile
 from concurrent.futures import ThreadPoolExecutor, as_completed
 from collections import Counter
 
@@ -267,26 +268,251 @@ def fix_arabic_rtl_file(file_path):
     return convert_to_utf8_bom(file_path, apply_rtl_fix=True)
 
 
-def convert_to_utf8_bom(file_path, apply_rtl_fix=True):
-    """Ensures subtitle is saved in UTF-8 with BOM, clean line endings, and automated Arabic RTL fixes."""
+# ==========================================
+# Universal Subtitle I/O: any encoding (UTF-8/16/32, CP1256, CP1252) and any text format
+# (SRT, ASS/SSA, WebVTT, MicroDVD, SubViewer) -> one clean list of cues -> clean SRT
+# ==========================================
+_ARABIC_CHAR_RE = re.compile(r"[؀-ۿ]")
+_TL_RE = re.compile(
+    r"^\s*(?:(\d{1,3}):)?(\d{1,2}):(\d{1,2})[,.:;](\d{1,3})\s*-{1,2}>\s*"
+    r"(?:(\d{1,3}):)?(\d{1,2}):(\d{1,2})[,.:;](\d{1,3})"
+)
+_SUBVIEWER_RE = re.compile(r"^\s*(\d{1,2}):(\d{2}):(\d{2})\.(\d{2}),(\d{1,2}):(\d{2}):(\d{2})\.(\d{2})\s*$")
+_MDVD_RE = re.compile(r"^\s*\{(\d+)\}\{(\d*)\}(.*)$")
+
+
+def decode_subtitle_bytes(raw):
+    """Decodes subtitle bytes whatever the encoding: BOMs, BOM-less UTF-16, UTF-8, CP1256 (Arabic), CP1252."""
+    if not raw:
+        return ""
+    if raw.startswith(b"\xef\xbb\xbf"):
+        return raw[3:].decode("utf-8", errors="replace")
+    if raw.startswith((b"\xff\xfe\x00\x00", b"\x00\x00\xfe\xff")):
+        return raw.decode("utf-32", errors="replace")
+    if raw.startswith((b"\xff\xfe", b"\xfe\xff")):
+        return raw.decode("utf-16", errors="replace")
+    head = raw[:4096]
+    if head.count(b"\x00") > len(head) * 0.25:
+        enc = "utf-16-le" if head[1::2].count(0) > head[0::2].count(0) else "utf-16-be"
+        return raw.decode(enc, errors="replace")
+    try:
+        return raw.decode("utf-8")
+    except UnicodeDecodeError:
+        pass
+    lenient = raw.decode("utf-8", errors="replace")
+    non_ascii = sum(1 for b in raw if b >= 0x80)
+    if non_ascii and lenient.count("�") <= max(3, int(non_ascii * 0.01)):
+        return lenient  # real UTF-8 with a few corrupt bytes
+    try:
+        txt = raw.decode("cp1256")
+        letters = sum(1 for ch in txt if ord(ch) > 127 and ch.isalpha())
+        if letters == 0 or len(_ARABIC_CHAR_RE.findall(txt)) >= 0.5 * letters:
+            return txt
+    except UnicodeDecodeError:
+        pass
+    for enc in ("cp1252", "latin-1"):
+        try:
+            return raw.decode(enc)
+        except UnicodeDecodeError:
+            continue
+    return lenient
+
+
+def read_subtitle_text(path):
+    """Reads any subtitle file into text with clean \\n line endings ('' on failure)."""
+    try:
+        with open(path, "rb") as f:
+            raw = f.read()
+    except Exception:
+        return ""
+    txt = decode_subtitle_bytes(raw)
+    return txt.replace("\r\r\n", "\n").replace("\r\n", "\n").replace("\r", "\n").lstrip("﻿")
+
+
+def _tl_to_sec(h, m, s, frac):
+    return (int(h) if h else 0) * 3600 + int(m) * 60 + int(s) + int(frac.ljust(3, "0")[:3]) / 1000.0
+
+
+def _parse_timeline_cues(text):
+    """Lenient SRT / WebVTT parser (missing indexes, missing blank lines, 1-digit hours, '.' or ',' ms)."""
+    lines = text.split("\n")
+    cues = []
+    i, n = 0, len(lines)
+    while i < n:
+        m = _TL_RE.match(lines[i])
+        if not m:
+            i += 1
+            continue
+        g = m.groups()
+        st, et = _tl_to_sec(*g[0:4]), _tl_to_sec(*g[4:8])
+        i += 1
+        body = []
+        while i < n:
+            ln = lines[i]
+            if not ln.strip() or _TL_RE.match(ln):
+                break
+            if ln.strip().isdigit() and i + 1 < n and _TL_RE.match(lines[i + 1]):
+                break
+            body.append(ln.rstrip())
+            i += 1
+        txt = "\n".join(body)
+        txt = re.sub(r"<\d{1,2}:\d{2}(?::\d{2})?[.,]\d{3}>", "", txt)  # VTT karaoke timestamps
+        cues.append((st, et, txt))
+    return cues
+
+
+def _parse_ass_cues(ass_text):
+    lines = ass_text.splitlines()
+    in_events = False
+    format_fields = []
+    cues = []
+
+    def parse_ass_time(t_str):
+        m = re.match(r"(\d+):(\d{1,2}):(\d{1,2})[.:](\d{1,3})", t_str.strip())
+        if not m:
+            return None
+        frac = m.group(4)
+        frac_s = int(frac) / (10 ** len(frac))
+        return int(m.group(1)) * 3600 + int(m.group(2)) * 60 + int(m.group(3)) + frac_s
+
+    for line in lines:
+        s = line.strip()
+        if s.lower() == "[events]":
+            in_events = True
+            continue
+        if not in_events:
+            continue
+        if s.startswith("[") and s.endswith("]"):
+            break
+        if s.lower().startswith("format:"):
+            format_fields = [f.strip().lower() for f in s[7:].split(",")]
+        elif s.lower().startswith("dialogue:"):
+            fields = format_fields or ["layer", "start", "end", "style", "name", "marginl", "marginr", "marginv", "effect", "text"]
+            vals = s[9:].split(",", len(fields) - 1)
+            if len(vals) != len(fields):
+                continue
+            row = dict(zip(fields, vals))
+            t_start = parse_ass_time(row.get("start", ""))
+            t_end = parse_ass_time(row.get("end", ""))
+            if t_start is None or t_end is None:
+                continue
+            raw_txt = row.get("text", "")
+            if re.search(r"\\p[1-9]", raw_txt):  # vector drawings, not dialogue
+                continue
+            clean_txt = re.sub(r"\{[^}]*\}", "", raw_txt)
+            clean_txt = clean_txt.replace("\\N", "\n").replace("\\n", "\n").replace("\\h", " ").strip()
+            if clean_txt and t_end > t_start:
+                cues.append((t_start, t_end, clean_txt))
+    return cues
+
+
+def _parse_subviewer_cues(text):
+    lines = text.split("\n")
+    cues = []
+    i = 0
+    while i < len(lines):
+        m = _SUBVIEWER_RE.match(lines[i])
+        if not m:
+            i += 1
+            continue
+        g = [int(x) for x in m.groups()]
+        st = g[0] * 3600 + g[1] * 60 + g[2] + g[3] / 100.0
+        et = g[4] * 3600 + g[5] * 60 + g[6] + g[7] / 100.0
+        i += 1
+        body = []
+        while i < len(lines) and lines[i].strip() and not _SUBVIEWER_RE.match(lines[i]):
+            body.append(lines[i].replace("[br]", "\n").replace("[BR]", "\n"))
+            i += 1
+        cues.append((st, et, "\n".join(body)))
+    return cues
+
+
+def _parse_microdvd_cues(text, fps=None):
+    rows = [m for m in (_MDVD_RE.match(l) for l in text.split("\n")) if m]
+    if len(rows) < 3:
+        return []
+    fps_val = float(fps or 23.976)
+    try:
+        cand = float(rows[0].group(3).strip().replace(",", "."))
+        if rows[0].group(1) in ("0", "1") and 10.0 < cand < 61.0:
+            fps_val = cand
+            rows = rows[1:]
+    except ValueError:
+        pass
+    cues = []
+    for m in rows:
+        a = int(m.group(1))
+        b = int(m.group(2)) if m.group(2) else a + int(fps_val * 3)
+        txt = re.sub(r"\{[^}]*\}", "", m.group(3)).replace("|", "\n").strip()
+        if txt and b > a:
+            cues.append((a / fps_val, b / fps_val, txt))
+    return cues
+
+
+def parse_subtitle_cues(text, fps=None):
+    """Parses SRT / VTT / ASS / SSA / SubViewer / MicroDVD text into a sorted list of (start_s, end_s, text)."""
+    if not text:
+        return []
+    text = text.replace("\r\r\n", "\n").replace("\r\n", "\n").replace("\r", "\n").lstrip("﻿")
+    if "[Events]" in text and re.search(r"^\s*Dialogue\s*:", text, re.M | re.I):
+        cues = _parse_ass_cues(text)
+    else:
+        cues = _parse_timeline_cues(text)
+        if not cues:
+            cues = _parse_subviewer_cues(text)
+        if not cues:
+            cues = _parse_microdvd_cues(text, fps)
+    out = []
+    for st, et, txt in cues:
+        txt = txt.strip("\n")
+        if not txt.strip():
+            continue
+        if et <= st:
+            et = st + 2.0
+        out.append((st, et, txt))
+    out.sort(key=lambda c: c[0])
+    return out
+
+
+def _fmt_srt_ts(sec):
+    ms = max(0, int(round(sec * 1000)))
+    return f"{ms // 3600000:02d}:{(ms % 3600000) // 60000:02d}:{(ms % 60000) // 1000:02d},{ms % 1000:03d}"
+
+
+def cues_to_srt(cues):
+    blocks = []
+    for i, c in enumerate(cues, 1):
+        blocks.append(f"{i}\n{_fmt_srt_ts(c[0])} --> {_fmt_srt_ts(c[1])}\n{c[2]}")
+    return "\n\n".join(blocks) + "\n"
+
+
+def detect_subtitle_language(text):
+    """Very small script detector: 'ar' when Arabic letters dominate, else 'en'."""
+    sample = text[:200000]
+    ar = len(_ARABIC_CHAR_RE.findall(sample))
+    latin = len(re.findall(r"[A-Za-z]", re.sub(r"<[^>]+>|\{[^}]*\}", "", sample)))
+    return "ar" if ar >= 0.3 * max(1, ar + latin) else "en"
+
+
+def convert_to_utf8_bom(file_path, apply_rtl_fix=True, fps=None):
+    """
+    Normalizes ANY subtitle (any encoding, SRT/ASS/SSA/VTT/MicroDVD/SubViewer) into clean UTF-8-BOM SRT:
+    sorted + renumbered cues, ads removed, Arabic RTL punctuation fixed. Returns True when cues were found.
+    """
     if not os.path.exists(file_path):
         return False
-    with open(file_path, "rb") as f:
-        raw = f.read()
-
-    encodings = ["utf-8-sig", "utf-8", "windows-1256", "cp1256", "iso-8859-6"]
-    for enc in encodings:
-        try:
-            text = raw.decode(enc)
-            text = text.replace('\r\r\n', '\n').replace('\r\n', '\n').replace('\r', '\n')
-            if apply_rtl_fix:
-                text = fix_arabic_rtl_text(text)
-            with open(file_path, "w", encoding="utf-8-sig", newline="\n") as out_f:
-                out_f.write(text)
-            return True
-        except Exception:
-            continue
-    return False
+    text = read_subtitle_text(file_path)
+    cues = parse_subtitle_cues(text, fps=fps)
+    if cues:
+        text = cues_to_srt(cues)
+    if apply_rtl_fix:
+        text = fix_arabic_rtl_text(text)
+    try:
+        with open(file_path, "w", encoding="utf-8-sig", newline="\n") as out_f:
+            out_f.write(text)
+    except Exception:
+        return False
+    return bool(cues)
 
 
 # ==========================================
@@ -699,18 +925,19 @@ def search_wyzie(imdb_id, season=None, episode=None, lang="ar", api_key=None):
 
 
 def deduce_release_type(name, all_releases=None, commentary=None):
-    """Deduces if a subtitle is timed for BluRay/Remux, WEB-DL, or DVD."""
+    """Deduces if a subtitle is timed for BluRay/Remux, WEB-DL, or DVD (token-based, no 'nf' in 'info' false hits)."""
     text = (name or "").lower()
     if all_releases:
         text += " " + " ".join([str(r).lower() for r in all_releases])
     if commentary:
         text += " " + normalize_fancy_unicode(commentary)
-
-    bluray_signals = ["bluray", "blu-ray", "bdrip", "brrip", "remux", "uhd", "framestor", "cinephiles", "epsilon", "fgt", "ctrlhd", "wildcat"]
-    web_signals = ["web-dl", "webrip", "web", "atvp", "amzn", "nf", "dsnp", "max", "hbo", "itunes", "flux", "ethel", "ntb"]
-
-    has_bd = any(s in text for s in bluray_signals)
-    has_web = any(s in text for s in web_signals)
+    tokens = set(re.split(r"[^a-z0-9]+", text))
+    bd_sub = ["bluray", "blu-ray", "bdrip", "brrip", "bdremux", "remux"]
+    bd_tok = {"uhd", "bd", "framestor", "cinephiles", "epsilon", "fgt", "ctrlhd", "wildcat"}
+    web_sub = ["web-dl", "webdl", "webrip", "itunes"]
+    web_tok = {"web", "atvp", "amzn", "nf", "dsnp", "hmax", "max", "hbo", "flux", "ethel", "ntb", "pcok", "hulu"}
+    has_bd = any(s in text for s in bd_sub) or bool(tokens & bd_tok)
+    has_web = any(s in text for s in web_sub) or bool(tokens & web_tok)
     if has_bd and has_web:
         return "both"
     if has_bd:
@@ -800,8 +1027,9 @@ def search_all_subtitles(query, imdb_id=None, lang="ar", release_type=None, seas
 
     combined = []
     target_rel = (release_type or "").lower()
-    want_bluray = any(k in target_rel for k in ["remux", "bluray", "blu-ray", "uhd", "bdrip", "brrip"])
-    want_web = any(k in target_rel for k in ["web", "web-dl", "webrip", "amzn", "nf", "atvp", "itunes", "dsnp", "hmax"])
+    target_tokens = set(re.split(r"[^a-z0-9]+", target_rel))
+    want_bluray = any(k in target_rel for k in ["remux", "bluray", "blu-ray", "bdrip", "brrip"]) or "uhd" in target_tokens
+    want_web = any(k in target_rel for k in ["web-dl", "webrip", "itunes"]) or bool(target_tokens & {"web", "amzn", "nf", "atvp", "dsnp", "hmax"})
 
     grp_match = re.search(r"-([a-zA-Z0-9_]{2,15})(?:\.[a-z0-9]{2,4})?$", target_rel)
     target_group = grp_match.group(1).lower() if grp_match else ""
@@ -859,8 +1087,9 @@ def search_all_subtitles(query, imdb_id=None, lang="ar", release_type=None, seas
             norm_blob = full_blob.lower()
             if target_group and len(target_group) >= 3 and re.search(rf"\b{re.escape(target_group)}\b", norm_blob):
                 score += 260
-            for ptag in ["amzn", "nf", "netflix", "atvp", "itunes", "dsnp", "hmax", "bluray", "remux", "web-dl", "webrip"]:
-                if ptag in target_rel and ptag in norm_blob:
+            blob_tokens = set(re.split(r"[^a-z0-9]+", norm_blob))
+            for ptag in ["amzn", "nf", "netflix", "atvp", "itunes", "dsnp", "hmax", "bluray", "remux", "webdl", "webrip"]:
+                if ptag in target_tokens and ptag in blob_tokens:
                     score += 90
 
             trans_lower = (s["translator"] + " " + (s.get("author") or "") + " " + (s.get("commentary") or "")).lower()
@@ -915,76 +1144,12 @@ def search_all_subtitles(query, imdb_id=None, lang="ar", release_type=None, seas
 
 def vtt_to_srt(vtt_text):
     """Converts WebVTT format to standard SubRip SRT."""
-    lines = vtt_text.splitlines()
-    srt_lines = []
-    counter = 1
-    i = 0
-    while i < len(lines):
-        line = lines[i].strip()
-        if "-->" in line:
-            ts = re.sub(r'(\d{2}:\d{2}:\d{2})\.(\d{3})', r'\1,\2', line)
-            srt_lines.append(str(counter))
-            srt_lines.append(ts)
-            counter += 1
-            i += 1
-            while i < len(lines) and lines[i].strip():
-                clean_text = re.sub(r'<[^>]+>', '', lines[i])
-                srt_lines.append(clean_text)
-                i += 1
-            srt_lines.append("")
-        i += 1
-    return "\n".join(srt_lines)
+    return cues_to_srt(parse_subtitle_cues(vtt_text))
 
 
 def ass_to_srt(ass_text):
     """Converts an ASS/SSA subtitle file into clean SRT so all players and alass handle it uniformly."""
-    lines = ass_text.splitlines()
-    in_events = False
-    format_fields = []
-    cues = []
-
-    def parse_ass_time(t_str):
-        m = re.match(r"(\d+):(\d{2}):(\d{2})\.(\d{2})", t_str.strip())
-        if not m:
-            return 0
-        h, mn, s, cs = int(m.group(1)), int(m.group(2)), int(m.group(3)), int(m.group(4))
-        return ((h * 3600 + mn * 60 + s) * 1000) + (cs * 10)
-
-    def fmt_srt_time(ms):
-        h = ms // 3600000
-        mn = (ms % 3600000) // 60000
-        s = (ms % 60000) // 1000
-        rem = ms % 1000
-        return f"{h:02d}:{mn:02d}:{s:02d},{rem:03d}"
-
-    for line in lines:
-        s = line.strip()
-        if s.lower() == "[events]":
-            in_events = True
-            continue
-        if in_events:
-            if s.startswith("[") and s.endswith("]"):
-                break
-            if s.lower().startswith("format:"):
-                format_fields = [f.strip().lower() for f in s[7:].split(",")]
-            elif s.lower().startswith("dialogue:") and format_fields:
-                vals = s[9:].split(",", len(format_fields) - 1)
-                if len(vals) == len(format_fields):
-                    row = dict(zip(format_fields, vals))
-                    t_start = parse_ass_time(row.get("start", "0:00:00.00"))
-                    t_end = parse_ass_time(row.get("end", "0:00:00.00"))
-                    raw_txt = row.get("text", "")
-                    # Strip ASS override tags like {\pos(...)} or {\c&H...}
-                    clean_txt = re.sub(r"\{[^}]*\}", "", raw_txt)
-                    clean_txt = clean_txt.replace("\\N", "\n").replace("\\n", "\n").strip()
-                    if clean_txt and t_end > t_start:
-                        cues.append((t_start, t_end, clean_txt))
-
-    cues.sort(key=lambda x: x[0])
-    out = []
-    for idx, (st, et, txt) in enumerate(cues, 1):
-        out.append(f"{idx}\n{fmt_srt_time(st)} --> {fmt_srt_time(et)}\n{txt}\n")
-    return "\n".join(out)
+    return cues_to_srt(_parse_ass_cues(ass_text))
 
 
 def download_subtitle_file(sub_item, output_dir, file_basename=None):
@@ -1053,41 +1218,31 @@ def download_subtitle_file(sub_item, output_dir, file_basename=None):
 
         if chosen_entry:
             raw_bytes = z.read(chosen_entry)
-            ext = os.path.splitext(chosen_entry)[1].lower()
             target_name = f"{file_basename}.srt" if file_basename else os.path.splitext(os.path.basename(chosen_entry))[0] + ".srt"
+            target_name = re.sub(r'[\\/*?:"<>|\x00-\x1f]', '_', target_name).strip(" .") or "subtitle.srt"
             target_path = os.path.join(output_dir, target_name)
-
-            if ext in [".ass", ".ssa"]:
-                # Decode and convert ASS to clean SRT
-                for enc in ["utf-8-sig", "utf-8", "windows-1256", "cp1256"]:
-                    try:
-                        ass_txt = raw_bytes.decode(enc)
-                        srt_txt = ass_to_srt(ass_txt)
-                        if srt_txt.strip():
-                            with open(target_path, "w", encoding="utf-8-sig", newline="\n") as out_f:
-                                out_f.write(srt_txt)
-                            break
-                    except Exception:
-                        continue
+            with open(target_path, "wb") as out_f:
+                out_f.write(raw_bytes)
+            if convert_to_utf8_bom(target_path, apply_rtl_fix=True):
+                extracted_files.append(target_path)
             else:
-                with open(target_path, "wb") as out_f:
-                    out_f.write(raw_bytes)
-
-            convert_to_utf8_bom(target_path, apply_rtl_fix=True)
-            extracted_files.append(target_path)
+                try:
+                    os.remove(target_path)
+                except Exception:
+                    pass
     else:
         target_name = f"{file_basename}.srt" if file_basename else "subtitle.srt"
+        target_name = re.sub(r'[\\/*?:"<>|\x00-\x1f]', '_', target_name).strip(" .") or "subtitle.srt"
         target_path = os.path.join(output_dir, target_name)
-        if content.startswith(b"WEBVTT"):
-            text = content.decode("utf-8", errors="replace")
-            srt_text = vtt_to_srt(text)
-            with open(target_path, "w", encoding="utf-8-sig", newline="\n") as out_f:
-                out_f.write(srt_text)
+        with open(target_path, "wb") as out_f:
+            out_f.write(content)
+        if convert_to_utf8_bom(target_path, apply_rtl_fix=True):
+            extracted_files.append(target_path)
         else:
-            with open(target_path, "wb") as out_f:
-                out_f.write(content)
-        convert_to_utf8_bom(target_path, apply_rtl_fix=True)
-        extracted_files.append(target_path)
+            try:
+                os.remove(target_path)
+            except Exception:
+                pass
 
     primary_file = extracted_files[0] if extracted_files else None
     return {"success": bool(primary_file), "files": extracted_files, "file_path": primary_file}
@@ -1103,7 +1258,7 @@ def check_embedded_arabic_sub(video_path_or_url, timeout=12):
     """
     try:
         cmd = [
-            "ffprobe", "-v", "error",
+            _ff_bin("ffprobe"), "-v", "error",
             "-select_streams", "s",
             "-show_entries", "stream=index,codec_name:stream_tags=language,title",
             "-of", "json",
@@ -1175,6 +1330,10 @@ def convert_pgs_sup_to_srt(sup_path, out_srt_path):
             num_objects = data[payload_start + 10]
             if num_objects > 0:
                 if active_start_ms is None:
+                    active_start_ms = pts_ms
+                elif pts_ms - active_start_ms >= 400:
+                    if pts_ms - active_start_ms <= 15000:
+                        cues.append((active_start_ms, pts_ms))
                     active_start_ms = pts_ms
             else:
                 if active_start_ms is not None and pts_ms > active_start_ms:
@@ -1289,13 +1448,459 @@ def extract_embedded_reference_sub(video_path, out_path=None):
     # Fallback with ffmpeg for text streams (e.g., MP4 mov_text)
     for map_spec in ("0:s:m:language:eng?", "0:s:0"):
         try:
-            cmd = ["ffmpeg", "-y", "-i", video_path, "-map", map_spec, "-c:s", "srt", out_path]
+            cmd = [_ff_bin("ffmpeg"), "-y", "-i", video_path, "-map", map_spec, "-c:s", "srt", out_path]
             subprocess.run(cmd, capture_output=True, encoding="utf-8", errors="replace", timeout=60)
             if os.path.exists(out_path) and os.path.getsize(out_path) > 1000:
                 return out_path
         except Exception:
             pass
     return None
+
+
+# ==========================================
+# Built-in Sync Engine (needs only numpy + ffmpeg)
+#   1. Speech map of the movie audio (webrtcvad if installed, otherwise a speech-band energy detector),
+#      or a cue map of the embedded reference subtitle.
+#   2. Global FFT cross-correlation over every common FPS ratio (23.976 / 24 / 25) -> offset + FPS.
+#   3. alass-style dynamic programming per cue (10 ms grid) -> handles cuts / ad breaks / different edits.
+#   4. Independent verification: early / middle / late thirds must each be locally optimal.
+# ==========================================
+SYNC_FRAME_SEC = 0.01
+FPS_RATIOS = [
+    1.0,
+    25.0 / (24000 / 1001), (24000 / 1001) / 25.0,
+    24.0 / (24000 / 1001), (24000 / 1001) / 24.0,
+    25.0 / 24.0, 24.0 / 25.0,
+]
+_SPEECH_CACHE = {}
+
+
+def _get_np():
+    try:
+        import numpy as np
+        return np
+    except Exception:
+        return None
+
+
+def _ff_bin(name):
+    found = shutil.which(name)
+    if found:
+        return found
+    skill_dir = os.path.dirname(os.path.abspath(__file__))
+    for cand in (
+        os.path.join(skill_dir, "bin", "alass-windows64", "ffmpeg", "bin", f"{name}.exe"),
+        os.path.join(skill_dir, "bin", "ffmpeg", "bin", f"{name}.exe"),
+        rf"C:\ffmpeg\bin\{name}.exe",
+        os.path.expanduser(rf"~\ffmpeg\bin\{name}.exe"),
+        rf"C:\Program Files\ffmpeg\bin\{name}.exe",
+    ):
+        if os.path.exists(cand):
+            return cand
+    return name
+
+
+def _pick_audio_stream(video_path):
+    """Returns (relative audio index, channels) of the default audio track."""
+    try:
+        res = subprocess.run(
+            [_ff_bin("ffprobe"), "-v", "error", "-select_streams", "a",
+             "-show_entries", "stream=index,channels:stream_disposition=default", "-of", "json", video_path],
+            capture_output=True, text=True, timeout=30, encoding="utf-8", errors="replace")
+        streams = json.loads(res.stdout or "{}").get("streams") or []
+    except Exception:
+        streams = []
+    if not streams:
+        return 0, 2
+    pick = 0
+    for i, st in enumerate(streams):
+        if (st.get("disposition") or {}).get("default") == 1:
+            pick = i
+            break
+    try:
+        ch = int(streams[pick].get("channels") or 2)
+    except Exception:
+        ch = 2
+    return pick, ch
+
+
+def _energy_vad_features(np, pcm, sr):
+    hop = int(sr * SYNC_FRAME_SEC)
+    n = len(pcm) // hop
+    if n <= 0:
+        return np.zeros(0, np.float32), np.zeros(0, np.float32)
+    frames = pcm[: n * hop].astype(np.float32).reshape(n, hop) * np.hanning(hop).astype(np.float32)
+    spec = np.abs(np.fft.rfft(frames, axis=1)) ** 2
+    freqs = np.fft.rfftfreq(hop, 1.0 / sr)
+    band = (freqs >= 250) & (freqs <= 3500)
+    be = spec[:, band].sum(axis=1)
+    tot = spec.sum(axis=1) + 1e-9
+    return np.log10(be + 1.0).astype(np.float32), (be / tot).astype(np.float32)
+
+
+def _features_to_mask(np, loge, ratio):
+    n = len(loge)
+    if n == 0:
+        return np.zeros(0, np.int8)
+    g_lo, g_hi = np.percentile(loge, 15), np.percentile(loge, 97)
+    g_thr = g_lo + 0.40 * (g_hi - g_lo)
+    blk = 6000  # 60 s blocks: adapt to loud / quiet scenes
+    thr = np.empty(n, np.float32)
+    for b0 in range(0, n, blk):
+        seg = loge[b0:b0 + blk]
+        lo, hi = np.percentile(seg, 15), np.percentile(seg, 97)
+        thr[b0:b0 + blk] = 0.5 * (lo + 0.40 * (hi - lo)) + 0.5 * g_thr
+    raw = ((loge > thr) & (ratio > 0.35)).astype(np.float32)
+    sm = np.convolve(raw, np.ones(15, np.float32) / 15.0, mode="same") > 0.4
+    return sm.astype(np.int8)
+
+
+def extract_speech_signal(video_path, timeout=1500):
+    """
+    Returns a numpy int8 array (1 = speech) with one value per 10 ms of the movie's main audio track.
+    Cached in memory and on disk, so several subtitles for the same movie cost one audio pass.
+    """
+    np = _get_np()
+    if np is None or not video_path or not os.path.exists(video_path):
+        return None
+    try:
+        st = os.stat(video_path)
+        key = f"{os.path.abspath(video_path)}|{st.st_size}|{int(st.st_mtime)}"
+    except OSError:
+        return None
+    if key in _SPEECH_CACHE:
+        return _SPEECH_CACHE[key]
+    import tempfile
+    cache_dir = os.path.join(tempfile.gettempdir(), "subsync_speech_cache")
+    cache_file = os.path.join(cache_dir, hashlib.md5(key.encode("utf-8")).hexdigest() + ".npy")
+    if os.path.exists(cache_file):
+        try:
+            arr = np.load(cache_file)
+            _SPEECH_CACHE[key] = arr
+            return arr
+        except Exception:
+            pass
+
+    try:
+        import webrtcvad
+        vad = webrtcvad.Vad(3)
+    except Exception:
+        vad = None
+
+    sr = 16000
+    a_idx, channels = _pick_audio_stream(video_path)
+    attempts = ([["-af", "pan=mono|c0=FC"]] if channels >= 6 else []) + [["-ac", "1"]]
+    hop_bytes = int(sr * SYNC_FRAME_SEC) * 2
+    for af in attempts:
+        cmd = [_ff_bin("ffmpeg"), "-nostdin", "-v", "error", "-i", video_path, "-map", f"0:a:{a_idx}",
+               "-vn", "-sn", "-dn", *af, "-ar", str(sr), "-acodec", "pcm_s16le", "-f", "s16le", "pipe:1"]
+        try:
+            proc = subprocess.Popen(cmd, stdout=subprocess.PIPE, stderr=subprocess.DEVNULL)
+        except Exception:
+            return None
+        parts_e, parts_r, parts_v = [], [], []
+        leftover = b""
+        t0 = time.time()
+        try:
+            while True:
+                buf = proc.stdout.read(hop_bytes * 3000)
+                if not buf:
+                    break
+                buf = leftover + buf
+                usable = len(buf) - (len(buf) % hop_bytes)
+                leftover = buf[usable:]
+                buf = buf[:usable]
+                if not buf:
+                    continue
+                if vad is not None:
+                    bits = bytearray(usable // hop_bytes)
+                    for k in range(len(bits)):
+                        try:
+                            bits[k] = 1 if vad.is_speech(buf[k * hop_bytes:(k + 1) * hop_bytes], sr) else 0
+                        except Exception:
+                            bits[k] = 0
+                    parts_v.append(np.frombuffer(bytes(bits), dtype=np.int8))
+                else:
+                    e, r = _energy_vad_features(np, np.frombuffer(buf, dtype="<i2"), sr)
+                    parts_e.append(e)
+                    parts_r.append(r)
+                if time.time() - t0 > timeout:
+                    proc.kill()
+                    break
+        finally:
+            try:
+                proc.stdout.close()
+                proc.wait(timeout=30)
+            except Exception:
+                pass
+        if vad is not None:
+            if not parts_v:
+                continue
+            raw = np.concatenate(parts_v).astype(np.float32)
+            mask = (np.convolve(raw, np.ones(5, np.float32) / 5.0, mode="same") > 0.5).astype(np.int8)
+        else:
+            if not parts_e:
+                continue
+            mask = _features_to_mask(np, np.concatenate(parts_e), np.concatenate(parts_r))
+        if len(mask) < 6000 or mask.mean() < 0.01:
+            continue
+        _SPEECH_CACHE[key] = mask
+        try:
+            os.makedirs(cache_dir, exist_ok=True)
+            np.save(cache_file, mask)
+        except Exception:
+            pass
+        return mask
+    return None
+
+
+def _cues_to_mask(np, cues, n, ratio=1.0, offset=0.0):
+    m = np.zeros(n, np.int8)
+    for c in cues:
+        a = int(round((c[0] * ratio + offset) / SYNC_FRAME_SEC))
+        b = int(round((c[1] * ratio + offset) / SYNC_FRAME_SEC))
+        if b <= 0 or a >= n:
+            continue
+        m[max(0, a):min(n, b)] = 1
+    return m
+
+
+def cues_signal(np, cues, pad_s=120.0):
+    end = max(c[1] for c in cues)
+    return _cues_to_mask(np, cues, int((end + pad_s) / SYNC_FRAME_SEC))
+
+
+def _global_align(np, cues, sig01, ratios=None, max_offset_s=900.0, pm=None, point_cues=False):
+    """FFT cross-correlation of +-1 maps for each FPS ratio. Returns (ratio, offset_s, details).
+    pm: optional ready-made weight signal (+1 speech/cue, negative = known silence, 0 = unknown).
+    point_cues: cues are single instants (start times only) -> subtitle map is impulses, not +-1 intervals."""
+    ratios = ratios or FPS_RATIOS
+    a = pm.astype(np.float32) if pm is not None else sig01.astype(np.float32) * 2.0 - 1.0
+    n = len(a)
+    max_end = max(c[1] for c in cues)
+    m_max = int(max_end * max(ratios) / SYNC_FRAME_SEC) + 10
+    nfft = 1 << int(np.ceil(np.log2(n + m_max + 1)))
+    A = np.fft.rfft(a, nfft)
+    K = min(int(max_offset_s / SYNC_FRAME_SEC), nfft // 2 - 1)
+    lags = np.concatenate([np.arange(-K, 0), np.arange(0, K + 1)])
+    details = []
+    for r in ratios:
+        m = int(max_end * r / SYNC_FRAME_SEC) + 10
+        b = _cues_to_mask(np, cues, m, ratio=r).astype(np.float32)
+        if not point_cues:
+            b = b * 2.0 - 1.0
+        corr = np.fft.irfft(A * np.conj(np.fft.rfft(b, nfft)), nfft)
+        vals = np.concatenate([corr[nfft - K:], corr[:K + 1]])
+        i = int(np.argmax(vals))
+        details.append({"ratio": r, "offset": float(lags[i] * SYNC_FRAME_SEC), "score": float(vals[i])})
+    base = details[0]
+    best = max(details, key=lambda d: d["score"])
+    margin = (0.02 * len(cues)) if point_cues else (0.004 * n)
+    if best["ratio"] != 1.0 and best["score"] - base["score"] < margin:
+        best = base
+    return best["ratio"], best["offset"], details
+
+
+def _cue_frames(np, cues, ratio):
+    S = np.array([int(round(c[0] * ratio / SYNC_FRAME_SEC)) for c in cues], dtype=np.int64)
+    E = np.array([int(round(c[1] * ratio / SYNC_FRAME_SEC)) for c in cues], dtype=np.int64)
+    E = np.maximum(E, S + 1)
+    return S, E
+
+
+def _prefix_pm(np, sig01, pm=None):
+    if pm is not None:
+        P = np.zeros(len(pm) + 1, np.float64)
+        np.cumsum(pm.astype(np.float64), out=P[1:])
+        return P
+    P = np.zeros(len(sig01) + 1, np.int64)
+    np.cumsum(sig01.astype(np.int64) * 2 - 1, out=P[1:])
+    return P
+
+
+def _cue_offset_scores(np, P, n, s, e, offs, outside_w=1.0):
+    """Speech agreement (+1 per speech frame, -1 otherwise and outside the movie) of one cue at every offset."""
+    rs, re_ = s + offs, e + offs
+    cs, ce = np.clip(rs, 0, n), np.clip(re_, 0, n)
+    outside = (re_ - rs) - (ce - cs)
+    return (P[ce] - P[cs] - outside_w * outside).astype(np.float64)
+
+
+def _dp_refine(np, cues, sig01, ratio, base_off_s, window_s=45.0, penalty=None, pm=None, outside_w=1.0, max_runs=12):
+    """alass-style DP: every cue picks an offset (10 ms grid); changing offset costs `penalty`."""
+    n = len(pm) if pm is not None else len(sig01)
+    P = _prefix_pm(np, sig01, pm)
+    S, E = _cue_frames(np, cues, ratio)
+    lens = E - S
+    W = int(window_s / SYNC_FRAME_SEC)
+    base = int(round(base_off_s / SYNC_FRAME_SEC))
+    offs = np.arange(base - W, base + W + 1, dtype=np.int64)
+    if penalty is None:
+        penalty = float(np.clip(3.0 * np.median(lens), 300.0, 900.0)) if pm is None else 3.0
+    m = len(cues)
+    back_sw = np.zeros((m, len(offs)), dtype=bool)
+    back_arg = np.zeros(m, dtype=np.int64)
+    sc = _cue_offset_scores(np, P, n, S[0], E[0], offs, outside_w)
+    dp = sc.copy()
+    const_total = sc.copy()
+    for j in range(1, m):
+        sc = _cue_offset_scores(np, P, n, S[j], E[j], offs, outside_w)
+        const_total += sc
+        bi = int(np.argmax(dp))
+        bv = dp[bi] - penalty
+        sw = bv > dp
+        dp = np.where(sw, bv, dp) + sc
+        back_sw[j] = sw
+        back_arg[j] = bi
+    idx = int(np.argmax(dp))
+    pw_total = float(dp[idx])
+    chosen = np.empty(m, dtype=np.int64)
+    for j in range(m - 1, -1, -1):
+        chosen[j] = idx
+        if j > 0 and back_sw[j, idx]:
+            idx = int(back_arg[j])
+    ci = int(np.argmax(const_total))
+    const_off = float(offs[ci] * SYNC_FRAME_SEC)
+    const_score = float(const_total[ci])
+    per_cue = offs[chosen] * SYNC_FRAME_SEC
+
+    runs = []
+    for j, o in enumerate(per_cue):
+        if runs and abs(runs[-1][2] - o) < 1e-9:
+            runs[-1][1] = j
+        else:
+            runs.append([j, j, float(o)])
+    gain_needed = penalty if pm is not None else max(2.0 * penalty, 0.01 * float(lens.sum()))  # sparse mode: penalty already paid inside pw_total
+    if len(runs) > 1 and len(runs) <= max_runs and (pw_total - const_score) >= gain_needed:
+        # Boundary refinement: best split cue between neighbouring runs, never letting a cue jump before its predecessor
+        def _one(j, off_s):
+            o = np.array([int(round(off_s / SYNC_FRAME_SEC))], dtype=np.int64)
+            return float(_cue_offset_scores(np, P, n, S[j], E[j], o, outside_w)[0])
+        for r_i in range(len(runs) - 1):
+            ra, rb = runs[r_i], runs[r_i + 1]
+            oa, ob = ra[2], rb[2]
+            lo_j = max(ra[0] + 1, rb[0] - 15)
+            hi_j = min(rb[1], rb[0] + 15)
+            best_k, best_v = rb[0], None
+            for k in range(lo_j, hi_j + 1):
+                prev_end = cues[k - 1][1] * ratio + oa
+                if cues[k][0] * ratio + ob < prev_end - 0.25:
+                    continue
+                v = sum(_one(j, oa) for j in range(lo_j - 1, k)) + sum(_one(j, ob) for j in range(k, hi_j + 1))
+                if best_v is None or v > best_v:
+                    best_v, best_k = v, k
+            if best_v is not None and best_k != rb[0]:
+                ra[1] = best_k - 1
+                rb[0] = best_k
+        per_cue = np.empty(m, dtype=np.float64)
+        for a_j, b_j, o in runs:
+            per_cue[a_j:b_j + 1] = o
+        return [float(o) for o in per_cue], runs, pw_total
+    return [const_off] * m, [[0, m - 1, const_off]], const_score
+
+
+def signal_timing_check(np, cues, sig01, search_s=2.5, is_reference=False):
+    """
+    Independent verification: splits the subtitle into early / middle / late thirds and checks that each third
+    is already at its best position (no shift within +-search_s improves it).
+    Returns dict(matched, offset, drift, precision, lift, seg_deltas).
+    """
+    n = len(sig01)
+    if not cues or n == 0:
+        return {"matched": False, "offset": 0.0, "drift": 99.0, "precision": 0.0, "lift": 0.0, "seg_deltas": []}
+    P = _prefix_pm(np, sig01)
+    S, E = _cue_frames(np, cues, 1.0)
+    cs, ce = np.clip(S, 0, n), np.clip(E, 0, n)
+    lens = E - S
+    speech_on = ((P[ce] - P[cs]) + (ce - cs)) // 2
+    precision = float(speech_on.sum()) / max(1.0, float(lens.sum()))
+    lo, hi = int(max(0, S.min())), int(min(n, E.max()))
+    base_frac = float(sig01[lo:hi].mean()) if hi > lo else float(sig01.mean())
+    lift = precision / max(1e-3, base_frac)
+
+    K = int(search_s / SYNC_FRAME_SEC)
+    offs = np.arange(-K, K + 1, dtype=np.int64)
+    m = len(cues)
+    thirds = [(0, m // 3), (m // 3, (2 * m) // 3), ((2 * m) // 3, m)] if m >= 9 else [(0, m)]
+    deltas, oks = [], []
+    for a, b in thirds:
+        if b <= a:
+            continue
+        rs = S[a:b, None] + offs[None, :]
+        re_ = E[a:b, None] + offs[None, :]
+        c_s, c_e = np.clip(rs, 0, n), np.clip(re_, 0, n)
+        tot = (P[c_e] - P[c_s] - ((re_ - rs) - (c_e - c_s))).sum(axis=0).astype(np.float64)
+        bi = int(np.argmax(tot))
+        d = float(offs[bi] * SYNC_FRAME_SEC)
+        seg_frames = float(lens[a:b].sum())
+        near_opt = tot[K] >= tot[bi] - 0.01 * seg_frames
+        deltas.append(d)
+        oks.append(abs(d) <= 0.20 or near_opt)
+    med = sorted(deltas)[len(deltas) // 2] if deltas else 0.0
+    drift = (max(deltas) - min(deltas)) if deltas else 0.0
+
+    # Significance vs a null distribution: the same cues placed 30-300 s away. A subtitle of another movie / cut
+    # can be "optimized" onto speech, but it never stands far above its own null distribution.
+    null_offs = np.array([s * k for k in (31, 47, 63, 82, 101, 127, 151, 179, 211, 243, 277, 299) for s in (-1, 1)], dtype=np.float64)
+    null_fr = np.round(null_offs / SYNC_FRAME_SEC).astype(np.int64)
+
+    def _precision_at(a, b, offs_fr):
+        rs = S[a:b, None] + offs_fr[None, :]
+        re_ = E[a:b, None] + offs_fr[None, :]
+        c_s, c_e = np.clip(rs, 0, n), np.clip(re_, 0, n)
+        on = ((P[c_e] - P[c_s]) + (c_e - c_s)) // 2
+        return on.sum(axis=0) / max(1.0, float(lens[a:b].sum()))
+
+    def _signif(a, b):
+        nulls = _precision_at(a, b, null_fr)
+        cur = float(_precision_at(a, b, np.array([0], dtype=np.int64))[0])
+        return (cur - float(nulls.mean())) / max(0.01, float(nulls.std()))
+
+    z_all = _signif(0, m)
+    z_thirds = [_signif(a, b) for a, b in thirds if b > a]
+    min_lift = 1.5 if is_reference else 1.25
+    matched = (bool(oks) and all(oks) and lift >= min_lift and z_all >= 6.0
+               and all(z >= 3.0 for z in z_thirds))
+    return {"matched": matched, "offset": round(med, 3), "drift": round(drift, 3), "precision": round(precision, 4),
+            "lift": round(lift, 3), "significance": round(z_all, 1), "thirds_significance": [round(z, 1) for z in z_thirds],
+            "seg_deltas": [round(d, 3) for d in deltas]}
+
+
+def builtin_align_subtitle(sub_path, sig01, out_path, allow_fps=True, max_offset_s=900.0):
+    """
+    Aligns any subtitle to a timing signal (speech map or reference-cue map) and writes clean SRT to out_path.
+    Returns info dict (mode, ratio, offset, segments) or None.
+    """
+    np = _get_np()
+    if np is None or sig01 is None or len(sig01) < 6000:
+        return None
+    cues = parse_subtitle_cues(read_subtitle_text(sub_path))
+    if len(cues) < 8:
+        return None
+    ratio, g_off, details = _global_align(np, cues, sig01, FPS_RATIOS if allow_fps else [1.0], max_offset_s)
+    per_cue, runs, _ = _dp_refine(np, cues, sig01, ratio, g_off)
+    new_cues = []
+    for (st, et, txt), o in zip(cues, per_cue):
+        ns, ne = st * ratio + o, et * ratio + o
+        if ne <= 0.05:
+            continue
+        new_cues.append((max(0.0, ns), ne, txt))
+    new_cues.sort(key=lambda c: c[0])
+    if len(new_cues) < 5:
+        return None
+    with open(out_path, "w", encoding="utf-8-sig", newline="\n") as f:
+        f.write(cues_to_srt(new_cues))
+
+    if len(runs) > 1:
+        mode = "piecewise"
+    elif abs(ratio - 1.0) > 1e-6:
+        mode = "affine"
+    elif abs(runs[0][2]) < 0.05:
+        mode = "natural"
+    else:
+        mode = "constant"
+    segments = [{"from": round(cues[a][0], 2), "to": round(cues[b][1], 2), "offset": round(o, 3)} for a, b, o in runs]
+    return {"mode": mode, "ratio": round(ratio, 7), "offset": round(runs[0][2], 3), "segments": segments, "path": out_path}
 
 
 # ==========================================
@@ -1316,21 +1921,11 @@ def get_alass_bin():
 
 
 def parse_sub_timestamps(sub_path):
-    """Returns (first_start_sec, last_end_sec, all_starts_list) from an SRT file."""
-    try:
-        with open(sub_path, "r", encoding="utf-8-sig", errors="ignore") as f:
-            text = f.read()
-        ts_matches = re.findall(r"(\d{2}):(\d{2}):(\d{2})[,.](\d{3})\s*-->\s*(\d{2}):(\d{2}):(\d{2})[,.](\d{3})", text)
-        if ts_matches:
-            def to_sec(h, m, s, ms):
-                return int(h) * 3600 + int(m) * 60 + int(s) + int(ms) / 1000.0
-            starts = [to_sec(*m[:4]) for m in ts_matches]
-            first_start = starts[0]
-            last_end = to_sec(*ts_matches[-1][4:])
-            return first_start, last_end, starts
-    except Exception:
-        pass
-    return None, None, []
+    """Returns (first_start_sec, last_end_sec, all_starts_list) from any subtitle file."""
+    cues = parse_subtitle_cues(read_subtitle_text(sub_path))
+    if not cues:
+        return None, None, []
+    return cues[0][0], max(c[1] for c in cues), [c[0] for c in cues]
 
 
 def shift_subtitle_timestamps(sub_path, offset_seconds, output_path=None):
@@ -1586,233 +2181,267 @@ def _get_autosubsync_bin():
     return None
 
 
-def sync_subtitle_with_alass(video_path, subtitle_path, output_path=None, ref_sub_path=None):
+def sync_subtitle_with_alass(video_path, subtitle_path, output_path=None, ref_sub_path=None, use_audio=True):
     """
-    Synchronizes subtitle using a hybrid mathematical + verified multi-tool waterfall:
-    0.5. Local Multi-Window Math Solver (solves constant, 25<->23.976 FPS affine, piecewise in <0.05s)
-    1. alass (runs on FPS pre-corrected subtitle first if affine+cut detected, else original)
-    2. lapse (Fallback if alass fails or fails post-sync verification)
-    3. ffsubsync --gss (Fallback with full-file FPS golden-section search)
-    4. autosubsync / subsync (Fallback)
-    Verifies full-movie 3-segment timing after each stage and picks the first verified match
-    (or the lowest-error candidate across all stages).
+    Fully automatic, verified synchronization of ANY subtitle (any format / encoding) to a local video.
+
+    Timing truth, best first:
+      a) embedded subtitle track of the video (text or Blu-ray PGS) -> exact,
+      b) the movie's own audio (speech map) when no usable embedded track exists.
+
+    Candidates, all verified against that truth:
+      0. the original file (kept untouched when it is already in sync),
+      1. built-in engine (FFT offset + FPS 23.976/24/25 + per-scene split DP),
+      2. legacy multi-window math solver (reference only),
+      3. alass, lapse, ffsubsync, autosubsync (when installed).
+    The best verified candidate wins; if nothing beats the original, the original is kept (never made worse).
+    The input file itself is never modified.
     """
+    if not os.path.exists(subtitle_path):
+        return {"error": True, "message": f"Subtitle file not found: {subtitle_path}"}
     if not output_path:
-        base, ext = os.path.splitext(subtitle_path)
-        output_path = f"{base}.synced{ext}"
+        base, _ = os.path.splitext(subtitle_path)
+        output_path = f"{base}.synced.srt"
+    base_out, _ = os.path.splitext(output_path)
+    ext_out = ".srt"
 
-    convert_to_utf8_bom(subtitle_path, apply_rtl_fix=True)
+    work_path = f"{base_out}.work{ext_out}"
+    shutil.copy2(subtitle_path, work_path)
+    if not convert_to_utf8_bom(work_path, apply_rtl_fix=True):
+        try:
+            os.remove(work_path)
+        except Exception:
+            pass
+        return {"error": True, "message": "تعذر قراءة ملف الترجمة (الصيغة غير مدعومة أو الملف فارغ)"}
 
-    # Extract reference subtitle once if not already provided
+    np = _get_np()
+    work_cues = parse_subtitle_cues(read_subtitle_text(work_path))
+    orig_first = work_cues[0][0] if work_cues else None
+
     cleanup_ref = False
     if not ref_sub_path and os.path.exists(video_path):
         ref_sub_path = extract_embedded_reference_sub(video_path)
         cleanup_ref = True
+    has_ref = bool(ref_sub_path and os.path.exists(ref_sub_path))
 
-    fps_precorrected_path = None
-    best_candidate = None
+    ref_sig = None
+    if has_ref:
+        ref_cues = parse_subtitle_cues(read_subtitle_text(ref_sub_path))
+        # A forced / signs-only / partial track is not a trustworthy reference -> use the audio instead
+        if len(ref_cues) < max(40, int(0.30 * len(work_cues))):
+            has_ref = False
+        elif np is not None:
+            ref_sig = cues_signal(np, ref_cues)
+
+    speech_sig = None
+    if not has_ref and use_audio and np is not None:
+        speech_sig = extract_speech_signal(video_path)
+
+    verify_sig = ref_sig if has_ref else speech_sig
+    ref_type = "embedded_sub" if has_ref else ("audio" if speech_sig is not None else "audio_unverified")
+    sync_source = ref_sub_path if has_ref else video_path
+
+    best = {"c": None}
     tools_tried = []
+    temp_paths = [work_path]
 
-    def _cleanup_temps():
+    def _cleanup():
+        for p in temp_paths:
+            if p and os.path.exists(p) and (best["c"] is None or p != best["c"]["path"]):
+                try:
+                    os.remove(p)
+                except Exception:
+                    pass
         if cleanup_ref and ref_sub_path and os.path.exists(ref_sub_path):
             try:
                 os.remove(ref_sub_path)
             except Exception:
                 pass
-        if fps_precorrected_path and os.path.exists(fps_precorrected_path):
-            try:
-                os.remove(fps_precorrected_path)
-            except Exception:
-                pass
+
+    def _evaluate(tool_name, cand_path, sync_mode=None, extra=None, bias=0.0):
+        temp_paths.append(cand_path)
+        if not os.path.exists(cand_path) or os.path.getsize(cand_path) < 100:
+            return False
+        convert_to_utf8_bom(cand_path, apply_rtl_fix=True)
+        cues_c = parse_subtitle_cues(read_subtitle_text(cand_path))
+        if len(cues_c) < 3 or len(cues_c) < 0.5 * max(1, len(work_cues)):
+            return False
+        shift = round(cues_c[0][0] - orig_first, 2) if orig_first is not None else 0.0
+        precision = None
+        if has_ref:
+            matched, off, drift = check_timing_against_reference(cand_path, ref_sub_path)
+            if ref_sig is not None:
+                precision = signal_timing_check(np, cues_c, ref_sig, is_reference=True)["precision"]
+            score = abs(off) + abs(drift) + (0.0 if matched else 5.0) + (2.0 * (1.0 - precision) if precision is not None else 0.0)
+        elif speech_sig is not None:
+            chk = signal_timing_check(np, cues_c, speech_sig)
+            matched, off, drift, precision = chk["matched"], chk["offset"], chk["drift"], chk["precision"]
+            score = abs(off) + drift + (0.0 if matched else 5.0) + 3.0 * (1.0 - precision)
+        else:
+            matched, off, drift = None, None, None
+            score = 50.0 + len(tools_tried)
+        score += bias
+        cand = {"tool": tool_name, "sync_mode": sync_mode, "path": cand_path, "shift_seconds": shift,
+                "verified_matched": bool(matched), "post_offset_seconds": off, "post_drift_seconds": drift,
+                "precision": precision, "score": score, "extra": extra or {}}
+        if best["c"] is None or score < best["c"]["score"]:
+            best["c"] = cand
+        return True if matched is None else bool(matched)
+
+    def _return(cand):
+        shutil.move(cand["path"], output_path)
+        tool = cand["tool"]
+        if tool == "already_matched" and not cand["verified_matched"]:
+            tool = "kept_original"
+        res = {
+            "success": True,
+            "output_file": output_path,
+            "tool": tool,
+            "sync_mode": cand.get("sync_mode") or ("natural" if tool in ("already_matched", "kept_original") else None),
+            "shift_seconds": cand["shift_seconds"],
+            "ref_type": ref_type,
+            "verified_matched": cand["verified_matched"],
+            "post_offset_seconds": cand["post_offset_seconds"],
+            "post_drift_seconds": cand["post_drift_seconds"],
+            "speech_precision": cand.get("precision"),
+            "tools_tried": tools_tried,
+        }
+        if cand.get("extra"):
+            res["details"] = {k: v for k, v in cand["extra"].items() if k != "path"}
+        if tool == "already_matched":
+            res["message"] = "التوقيت متطابق مسبقاً ولم يحتج أي تعديل"
+        elif tool == "kept_original":
+            res["message"] = "لم تتحسن الترجمة بأي أداة؛ أُبقي التوقيت الأصلي (تحقق يدوياً)"
+        elif cand["verified_matched"]:
+            res["message"] = f"تمت المزامنة والتحقق ({tool})"
+        else:
+            res["message"] = (f"ما قدرت أتأكد من التوقيت ({tool}) — غالباً الترجمة لنسخة/مونتاج مختلف أو لفلم ثاني؛ "
+                              "جرّب ترجمة ثانية لو لاحظت عدم تطابق")
+        return res
 
     try:
-        # Fast check: Short-circuit ONLY when already ultra-tight (<0.15s offset, <0.18s drift)
-        if ref_sub_path and os.path.exists(ref_sub_path):
-            is_matched, offset_s, drift_s = check_timing_against_reference(subtitle_path, ref_sub_path)
-            if is_matched and abs(offset_s) <= 0.15 and drift_s <= 0.18:
-                shutil.copy2(subtitle_path, output_path)
-                return {
-                    "success": True,
-                    "output_file": output_path,
-                    "tool": "already_matched",
-                    "sync_mode": "natural",
-                    "shift_seconds": offset_s,
-                    "drift_seconds": drift_s,
-                    "verified_matched": True,
-                    "post_offset_seconds": offset_s,
-                    "post_drift_seconds": drift_s,
-                    "message": f"التوقيت متطابق مسبقاً بدقة عالية (الفرق {offset_s:+.2f} ثانية)"
-                }
+        # 0. Original file (never made worse than this)
+        orig_c = None
+        if has_ref or speech_sig is not None:
+            cand0 = f"{base_out}.orig_cand{ext_out}"
+            shutil.copy2(work_path, cand0)
+            ok0 = _evaluate("already_matched", cand0, sync_mode="natural", bias=-0.03)
+            c = best["c"]
+            orig_c = c if ok0 else None
+            if ok0 and has_ref and c and abs(c["post_offset_seconds"]) <= 0.15 and c["post_drift_seconds"] <= 0.18:
+                return _return(c)
 
-        sync_source = ref_sub_path if (ref_sub_path and os.path.exists(ref_sub_path)) else video_path
-        ref_type = "embedded_sub" if (ref_sub_path and os.path.exists(ref_sub_path)) else "audio"
-        orig_first, _, _ = parse_sub_timestamps(subtitle_path)
-        base_out, ext_out = os.path.splitext(output_path)
+        # 1. Built-in engine against the strongest available signal
+        builtin_info = None
+        fps_pre = None
+        if verify_sig is not None:
+            tools_tried.append("builtin_engine")
+            cand_b = f"{base_out}.builtin{ext_out}"
+            try:
+                builtin_info = builtin_align_subtitle(work_path, verify_sig, cand_b)
+            except Exception:
+                builtin_info = None
+            if builtin_info:
+                if abs(builtin_info["ratio"] - 1.0) > 1e-6:
+                    fps_pre = f"{base_out}.fps_pre{ext_out}"
+                    shutil.copy2(cand_b, fps_pre)
+                    temp_paths.append(fps_pre)
+                _evaluate(f"builtin_{builtin_info['mode']}", cand_b, sync_mode=builtin_info["mode"], extra=builtin_info)
+                # Audio VAD has ~0.1-0.2 s uncertainty: an already-verified original is not nudged by less than that
+                if (not has_ref and orig_c is not None and builtin_info["mode"] in ("natural", "constant")
+                        and abs(builtin_info["offset"]) < 0.20):
+                    best["c"] = orig_c
+                if best["c"] and best["c"]["verified_matched"]:
+                    return _return(best["c"])
 
-        def _evaluate_candidate(tool_name, cand_path, sync_mode=None):
-            nonlocal best_candidate
-            if not os.path.exists(cand_path) or os.path.getsize(cand_path) <= 1000:
-                return False
-            convert_to_utf8_bom(cand_path, apply_rtl_fix=True)
-            synced_first, _, _ = parse_sub_timestamps(cand_path)
-            shift = round((synced_first or 0) - (orig_first or 0), 2) if (orig_first is not None and synced_first is not None) else 0.0
-            if ref_sub_path and os.path.exists(ref_sub_path):
-                post_matched, post_offset, post_drift = check_timing_against_reference(cand_path, ref_sub_path)
-            else:
-                post_matched, post_offset, post_drift = (True, 0.0, 0.0)
-            score = abs(post_offset) + abs(post_drift)
-            cand_info = {
-                "tool": tool_name,
-                "sync_mode": sync_mode,
-                "path": cand_path,
-                "shift_seconds": shift,
-                "verified_matched": post_matched,
-                "post_offset_seconds": post_offset,
-                "post_drift_seconds": post_drift,
-                "score": score,
-            }
-            if best_candidate is None or score < best_candidate["score"]:
-                if best_candidate and best_candidate["path"] != cand_path and os.path.exists(best_candidate["path"]):
-                    try:
-                        os.remove(best_candidate["path"])
-                    except Exception:
-                        pass
-                best_candidate = cand_info
-            elif os.path.exists(cand_path):
-                try:
-                    os.remove(cand_path)
-                except Exception:
-                    pass
-            return post_matched
-
-        def _return_cand(cand):
-            shutil.move(cand["path"], output_path)
-            res = {
-                "success": True,
-                "output_file": output_path,
-                "tool": cand["tool"],
-                "shift_seconds": cand["shift_seconds"],
-                "ref_type": ref_type,
-                "verified_matched": cand["verified_matched"],
-                "post_offset_seconds": cand["post_offset_seconds"],
-                "post_drift_seconds": cand["post_drift_seconds"],
-                "tools_tried": tools_tried,
-            }
-            if cand.get("sync_mode"):
-                res["sync_mode"] = cand["sync_mode"]
-            return res
-
-        # 0.5. Local Multi-Window Mathematical Solver (handles FPS a*t+b, constant, piecewise)
-        if ref_sub_path and os.path.exists(ref_sub_path):
+        # 2. Legacy multi-window math solver (reference only)
+        if has_ref:
             try:
                 local_ref_data = _build_local_ref_data_from_srt(ref_sub_path)
-                if local_ref_data:
-                    raw_sub_text = None
-                    for enc in ("utf-8-sig", "utf-8", "cp1256", "windows-1256", "iso-8859-6"):
-                        try:
-                            with open(subtitle_path, "r", encoding=enc) as sf:
-                                raw_sub_text = sf.read().replace("\r\r\n", "\n").replace("\r\n", "\n").replace("\r", "\n")
-                            break
-                        except Exception:
-                            continue
-                    if raw_sub_text:
-                        sub_cues = _parse_srt_all_cues_from_text(raw_sub_text)
-                        math_model = _solve_stream_sync_model(local_ref_data, sub_cues)
-                        m_mode = math_model.get("mode")
-                        if math_model.get("tier") in (0, 1) and m_mode in ("constant", "affine", "piecewise"):
-                            tools_tried.append(f"math_solver_{m_mode}")
-                            transformed_txt = _apply_stream_sync_model(raw_sub_text, math_model)
-                            cand_math = f"{base_out}.math{ext_out}"
-                            with open(cand_math, "w", encoding="utf-8-sig", newline="\n") as mf:
-                                mf.write(transformed_txt)
-                            if m_mode == "affine":
-                                fps_precorrected_path = f"{base_out}.fps_pre{ext_out}"
-                                shutil.copy2(cand_math, fps_precorrected_path)
-                            matched_math = _evaluate_candidate(f"math_solver_{m_mode}", cand_math, sync_mode=m_mode)
-                            if (
-                                matched_math
-                                and best_candidate
-                                and abs(best_candidate["post_offset_seconds"]) <= 0.25
-                                and best_candidate["post_drift_seconds"] <= 0.20
-                            ):
-                                return _return_cand(best_candidate)
+                raw_sub_text = read_subtitle_text(work_path)
+                if local_ref_data and raw_sub_text:
+                    math_model = _solve_stream_sync_model(local_ref_data, _parse_srt_all_cues_from_text(raw_sub_text))
+                    m_mode = math_model.get("mode")
+                    if math_model.get("tier") in (0, 1) and m_mode in ("constant", "affine", "piecewise"):
+                        tools_tried.append(f"math_solver_{m_mode}")
+                        cand_math = f"{base_out}.math{ext_out}"
+                        with open(cand_math, "w", encoding="utf-8-sig", newline="\n") as mf:
+                            mf.write(_apply_stream_sync_model(raw_sub_text, math_model))
+                        if m_mode == "affine" and not fps_pre:
+                            fps_pre = f"{base_out}.fps_pre{ext_out}"
+                            shutil.copy2(cand_math, fps_pre)
+                            temp_paths.append(fps_pre)
+                        _evaluate(f"math_solver_{m_mode}", cand_math, sync_mode=m_mode)
+                        c = best["c"]
+                        if c and c["verified_matched"] and abs(c["post_offset_seconds"]) <= 0.25 and c["post_drift_seconds"] <= 0.20:
+                            return _return(c)
             except Exception:
                 pass
 
-        # 1. Tool 1: alass (try FPS pre-corrected first when affine detected, then original)
+        # 3. External tools
         alass_bin = get_alass_bin()
         if alass_bin:
-            if fps_precorrected_path and os.path.exists(fps_precorrected_path):
+            if fps_pre and os.path.exists(fps_pre):
                 tools_tried.append("alass_post_fps")
-                cand_alass_fps = f"{base_out}.alass_fps{ext_out}"
+                cand = f"{base_out}.alass_fps{ext_out}"
                 try:
-                    subprocess.run([alass_bin, sync_source, fps_precorrected_path, cand_alass_fps], capture_output=True, text=True, timeout=180, encoding="utf-8", errors="replace")
-                    if _evaluate_candidate("alass_post_fps", cand_alass_fps, sync_mode="affine"):
-                        return _return_cand(best_candidate)
+                    subprocess.run([alass_bin, sync_source, fps_pre, cand], capture_output=True, text=True, timeout=300, encoding="utf-8", errors="replace")
+                    if _evaluate("alass_post_fps", cand, sync_mode="affine"):
+                        return _return(best["c"])
                 except Exception:
                     pass
-
             tools_tried.append("alass")
-            cand_alass = f"{base_out}.alass{ext_out}"
+            cand = f"{base_out}.alass{ext_out}"
             try:
-                subprocess.run([alass_bin, sync_source, subtitle_path, cand_alass], capture_output=True, text=True, timeout=180, encoding="utf-8", errors="replace")
-                if _evaluate_candidate("alass", cand_alass):
-                    return _return_cand(best_candidate)
+                subprocess.run([alass_bin, sync_source, work_path, cand], capture_output=True, text=True, timeout=300, encoding="utf-8", errors="replace")
+                if _evaluate("alass", cand):
+                    return _return(best["c"])
             except Exception:
                 pass
 
-        # 2. Tool 2: lapse (AutoSubSync bundled engine)
         lapse_bin = _get_lapse_bin()
         if lapse_bin:
             tools_tried.append("lapse")
-            cand_lapse = f"{base_out}.lapse{ext_out}"
+            cand = f"{base_out}.lapse{ext_out}"
             try:
-                subprocess.run(
-                    [lapse_bin, sync_source, subtitle_path, "auto", "--output", cand_lapse, "--no-backup", "--no-sidecar", "--encoding", "utf8-bom", "--quiet"],
-                    capture_output=True, text=True, timeout=180, encoding="utf-8", errors="replace"
-                )
-                if _evaluate_candidate("lapse", cand_lapse):
-                    return _return_cand(best_candidate)
+                subprocess.run([lapse_bin, sync_source, work_path, "auto", "--output", cand, "--no-backup", "--no-sidecar", "--encoding", "utf8-bom", "--quiet"],
+                               capture_output=True, text=True, timeout=300, encoding="utf-8", errors="replace")
+                if _evaluate("lapse", cand):
+                    return _return(best["c"])
             except Exception:
                 pass
 
-        # 3. Tool 3: ffsubsync (--gss across full file for FPS + offset search)
         ffs_bin = _get_ffsubsync_bin()
         if ffs_bin:
             tools_tried.append("ffsubsync")
-            cand_ffs = f"{base_out}.ffsubsync{ext_out}"
+            cand = f"{base_out}.ffsubsync{ext_out}"
             try:
-                max_off = "180" if ref_type == "embedded_sub" else "120"
-                subprocess.run(
-                    [ffs_bin, sync_source, "-i", subtitle_path, "-o", cand_ffs, "--gss", "--max-offset-seconds", max_off],
-                    capture_output=True, text=True, timeout=180, encoding="utf-8", errors="replace"
-                )
-                if _evaluate_candidate("ffsubsync", cand_ffs):
-                    return _return_cand(best_candidate)
+                max_off = "180" if has_ref else "120"
+                subprocess.run([ffs_bin, sync_source, "-i", work_path, "-o", cand, "--gss", "--max-offset-seconds", max_off],
+                               capture_output=True, text=True, timeout=600, encoding="utf-8", errors="replace")
+                if _evaluate("ffsubsync", cand):
+                    return _return(best["c"])
             except Exception:
                 pass
 
-        # 4. Tool 4: autosubsync / subsync
         auto_bin = _get_autosubsync_bin()
         if auto_bin:
             tools_tried.append("autosubsync")
-            cand_auto = f"{base_out}.autosubsync{ext_out}"
+            cand = f"{base_out}.autosubsync{ext_out}"
             try:
-                subprocess.run(
-                    [auto_bin, video_path, subtitle_path, cand_auto],
-                    capture_output=True, text=True, timeout=180, encoding="utf-8", errors="replace"
-                )
-                if _evaluate_candidate("autosubsync", cand_auto):
-                    return _return_cand(best_candidate)
+                subprocess.run([auto_bin, video_path, work_path, cand], capture_output=True, text=True, timeout=600, encoding="utf-8", errors="replace")
+                if _evaluate("autosubsync", cand):
+                    return _return(best["c"])
             except Exception:
                 pass
 
-        if best_candidate and os.path.exists(best_candidate["path"]):
-            return _return_cand(best_candidate)
-
+        if best["c"] and os.path.exists(best["c"]["path"]):
+            return _return(best["c"])
+        if not tools_tried:
+            return {"error": True, "message": "لا يوجد مرجع توقيت ولا أداة مزامنة: ثبّت numpy و ffmpeg (أو alass)"}
         return {"error": True, "message": f"تعذر ضبط التوقيت عبر الأدوات ({', '.join(tools_tried)})"}
     finally:
-        _cleanup_temps()
+        _cleanup()
 
 
 # Keep backwards-compatible alias
@@ -1893,8 +2522,8 @@ def extract_stream_reference_timestamps(media_url, is_series=False, timeout=28):
     if not media_url:
         return None
 
-    ffprobe_bin = shutil.which("ffprobe") or "ffprobe"
-    ffmpeg_bin = shutil.which("ffmpeg") or "ffmpeg"
+    ffprobe_bin = _ff_bin("ffprobe")
+    ffmpeg_bin = _ff_bin("ffmpeg")
 
     try:
         meta_cmd = [
@@ -2191,16 +2820,8 @@ def extract_stream_reference_timestamps(media_url, is_series=False, timeout=28):
 
 
 def _parse_srt_all_cues_from_text(srt_text):
-    """Returns list of (start_sec, end_sec) for all valid dialogue cues in an SRT string."""
-    cues = []
-    pattern = r"(\d{2}):(\d{2}):(\d{2})[,.](\d{3})\s*-->\s*(\d{2}):(\d{2}):(\d{2})[,.](\d{3})"
-    for m in re.finditer(pattern, srt_text or ""):
-        h1, m1, s1, ms1, h2, m2, s2, ms2 = (int(x) for x in m.groups())
-        st = h1 * 3600 + m1 * 60 + s1 + ms1 / 1000.0
-        et = h2 * 3600 + m2 * 60 + s2 + ms2 / 1000.0
-        if st >= 0.5 and et > st:
-            cues.append((st, et))
-    return cues
+    """Returns list of (start_sec, end_sec) for all valid dialogue cues in any subtitle text."""
+    return [(st, et) for st, et, _ in parse_subtitle_cues(srt_text or "") if st >= 0.5 and et > st]
 
 
 def _find_window_offset_consensus(ref_w, sub_w, max_shift=90.0, tol=0.55):
@@ -2662,50 +3283,222 @@ def _solve_stream_sync_model(ref_data, sub_cues):
     return best_model
 
 
-def _apply_stream_sync_model(srt_text, model):
-    """Applies Constant, Affine (FPS a*t+b), or Piecewise shift to all SRT timestamps, then applies fix_arabic_rtl_text."""
-    if not model or model.get("mode") in (None, "none", "natural"):
-        return fix_arabic_rtl_text(srt_text)
-
+def _model_transform_fn(model):
+    """Returns f(t) for any sync model (legacy constant/affine/piecewise, or builtin ratio + per-segment offsets)."""
+    if not model or model.get("mode") in (None, "none", "natural", "unreadable"):
+        return lambda t: t
     mode = model.get("mode")
     a = float(model.get("a", 1.0))
     b = float(model.get("b", 0.0))
     segments = model.get("segments") or []
+    if model.get("engine") == "builtin":
+        segs = sorted(segments, key=lambda x: x[0])
 
-    if mode == "constant" and abs(b) < 0.005:
-        return fix_arabic_rtl_text(srt_text)
-
-    def _transform_sec(sec):
-        if mode == "constant":
-            return sec + b
-        if mode == "affine":
-            return (a * sec) + b
-        if mode == "piecewise" and segments:
+        def _f(t, a=a, segs=segs, b=b):
+            off = b
+            for s_st, s_off in segs:
+                if t >= s_st:
+                    off = s_off
+                else:
+                    break
+            return a * t + off
+        return _f
+    if mode == "constant":
+        return lambda t: t + b
+    if mode == "affine":
+        return lambda t: a * t + b
+    if mode == "piecewise" and segments:
+        def _pw(t):
             for s_st, s_et, s_off in segments:
-                if s_st <= sec < s_et:
-                    return sec + s_off
-            return sec + segments[-1][2]
-        return sec
+                if s_st <= t < s_et:
+                    return t + s_off
+            return t + segments[-1][2]
+        return _pw
+    return lambda t: t
 
-    def _fmt(ms_val):
-        nh = ms_val // 3600000
-        nm = (ms_val % 3600000) // 60000
-        ns = (ms_val % 60000) // 1000
-        nms = ms_val % 1000
-        return f"{nh:02d}:{nm:02d}:{ns:02d},{nms:03d}"
+
+def _apply_stream_sync_model(srt_text, model):
+    """Applies any sync model to all SRT timestamps, then applies fix_arabic_rtl_text."""
+    if not model or model.get("mode") in (None, "none", "natural"):
+        return fix_arabic_rtl_text(srt_text)
+    if model.get("mode") == "constant" and model.get("engine") != "builtin" and abs(float(model.get("b", 0.0))) < 0.005:
+        return fix_arabic_rtl_text(srt_text)
+    fn = _model_transform_fn(model)
 
     def _shift_match(m):
         h1, m1, s1, ms1, h2, m2, s2, ms2 = (int(x) for x in m.groups())
         st_sec = h1 * 3600 + m1 * 60 + s1 + ms1 / 1000.0
         et_sec = h2 * 3600 + m2 * 60 + s2 + ms2 / 1000.0
-        new_st_ms = max(0, int(round(_transform_sec(st_sec) * 1000)))
-        new_et_ms = max(new_st_ms + 450, int(round(_transform_sec(et_sec) * 1000)))
-        return f"{_fmt(new_st_ms)} --> {_fmt(new_et_ms)}"
+        new_st = fn(st_sec)
+        new_et = new_st + (et_sec - st_sec) * float(model.get("a", 1.0))  # end follows its own start's segment
+        new_st_ms = max(0, int(round(new_st * 1000)))
+        new_et_ms = max(new_st_ms + 450, int(round(new_et * 1000)))
+        return f"{_fmt_srt_ts(new_st_ms / 1000.0)} --> {_fmt_srt_ts(new_et_ms / 1000.0)}"
 
-    pattern = r"(\d{2}):(\d{2}):(\d{2})[,.](\d{3})\s*-->\s*(\d{2}):(\d{2}):(\d{2})[,.](\d{3})"
-    shifted_text = re.sub(pattern, _shift_match, srt_text)
-    return fix_arabic_rtl_text(shifted_text)
+    pattern = r"(\d{1,3}):(\d{2}):(\d{2})[,.](\d{3})\s*-->\s*(\d{1,3}):(\d{2}):(\d{2})[,.](\d{3})"
+    return fix_arabic_rtl_text(re.sub(pattern, _shift_match, srt_text))
 
+
+def solve_stream_sync_builtin(ref_data, sub_cues):
+    """
+    Built-in engine on sparse stream windows: reference cue starts (text / PGS) or speech onsets (audio) inside a few
+    sampled windows vs subtitle cue starts. Exhaustive FFT search over +-15 min and every FPS ratio, then DP splits.
+    """
+    np = _get_np()
+    if np is None or not ref_data or len(sub_cues) < 8:
+        return None
+    times = sorted(ref_data.get("times") or [])
+    windows = ref_data.get("windows") or []
+    if len(times) < 6 or not windows:
+        return None
+    is_audio = ref_data.get("source") == "audio"
+    dur = max(float(ref_data.get("duration") or 0.0), max(c[1] for c in sub_cues), times[-1]) + 120.0
+    n = int(dur / SYNC_FRAME_SEC)
+    pm = np.zeros(n, np.float32)
+    for ws, we in windows:
+        a, b = max(0, int(ws / SYNC_FRAME_SEC)), min(n, int(we / SYNC_FRAME_SEC))
+        pm[a:b] = -0.12
+    tol_f = int((0.30 if is_audio else 0.20) / SYNC_FRAME_SEC)
+    tri = (1.0 - np.abs(np.arange(-tol_f, tol_f + 1)) / float(tol_f + 1)).astype(np.float32)  # peaked: optimum at the exact time
+    for t in times:
+        c = int(t / SYNC_FRAME_SEC)
+        lo, hi = c - tol_f, c + tol_f + 1
+        a0, b0 = max(0, lo), min(n, hi)
+        if b0 > a0:
+            pm[a0:b0] = np.maximum(pm[a0:b0], tri[a0 - lo:b0 - lo])
+    pts = [(c[0], c[0] + SYNC_FRAME_SEC) for c in sub_cues]
+    ratio, off, _ = _global_align(np, pts, None, FPS_RATIOS, 900.0, pm=pm, point_cues=True)
+    per_cue, runs, _ = _dp_refine(np, pts, None, ratio, off, window_s=45.0, pm=pm, outside_w=0.0, max_runs=4,
+                                  penalty=(5.0 if is_audio else 3.0))
+    # Every segment must be backed by >= 3 matched reference points, otherwise it merges into its neighbour
+    if len(runs) > 1:
+        P_ = _prefix_pm(np, None, pm)
+        S_, E_ = _cue_frames(np, pts, ratio)
+
+        def _hits(run):
+            o = np.array([int(round(run[2] / SYNC_FRAME_SEC))], dtype=np.int64)
+            return sum(1 for j in range(run[0], run[1] + 1)
+                       if _cue_offset_scores(np, P_, n, S_[j], E_[j], o, 0.0)[0] > 0.3)
+        merged = []
+        for run in runs:
+            if merged and _hits(run) < 3:
+                merged[-1][1] = run[1]
+            else:
+                merged.append(list(run))
+        if len(merged) > 1 and _hits(merged[0]) < 3:
+            merged[1][0] = merged[0][0]
+            merged = merged[1:]
+        runs = merged
+
+    # Splits can only be observed inside windows: put each boundary in the biggest dialogue gap between the
+    # last observed cue of one run and the first observed cue of the next.
+    def _observed(j, o):
+        t = sub_cues[j][0] * ratio + o
+        return any(ws <= t <= we for ws, we in windows)
+    segments = [[float(sub_cues[0][0]), float(runs[0][2])]]
+    for r_i in range(1, len(runs)):
+        ra, rb = runs[r_i - 1], runs[r_i]
+        obs_a = [j for j in range(ra[0], ra[1] + 1) if _observed(j, ra[2])]
+        obs_b = [j for j in range(rb[0], rb[1] + 1) if _observed(j, rb[2])]
+        lo = obs_a[-1] if obs_a else ra[1]
+        hi = obs_b[0] if obs_b else rb[0]
+        best_k, best_gap = rb[0], -1.0
+        for k in range(lo + 1, max(lo + 1, hi) + 1):
+            gap = sub_cues[k][0] - sub_cues[k - 1][1]
+            if gap > best_gap:
+                best_gap, best_k = gap, k
+        cut = 0.5 * (sub_cues[best_k - 1][1] + sub_cues[best_k][0])
+        segments.append([cut, float(rb[2])])
+
+    model = {"engine": "builtin", "a": round(ratio, 7), "b": float(runs[0][2]), "segments": segments}
+    fn = _model_transform_fn(dict(model, mode="x"))
+    new_starts = [fn(c[0]) for c in sub_cues]
+    tol = 0.35 if is_audio else 0.25
+    t_inl, t_wok, aw, t_res = _evaluate_transform_windows(ref_data, new_starts, lambda t: t, tol=tol)
+    l_inl, l_wok, _, l_res = _evaluate_transform_windows(ref_data, new_starts, lambda t: t, tol=tol * 2)
+    if len(segments) > 1:
+        mode = "piecewise"
+    elif abs(ratio - 1.0) > 1e-6:
+        mode = "affine"
+    elif abs(model["b"]) < 0.05:
+        mode = "natural"
+    else:
+        mode = "constant"
+    good = t_wok >= max(2, aw - 1) and t_inl >= max(5, int(0.35 * len(times)))
+    tier = (0 if mode in ("natural", "constant") and abs(model["b"]) <= 0.35 else 1) if good else 2
+    labels = {"natural": "✅ متزامنة أصلياً", "constant": f"🔄 تمت المزامنة ({model['b']:+.2f}s)",
+              "affine": "🔄 تمت المزامنة (ضبط FPS + التوقيت)", "piecewise": "🔄 تمت المزامنة (متعددة الفصول)"}
+    model.update({"mode": mode, "tier": tier, "score": round(t_inl * 4.0 + l_inl * 1.5 + t_wok * 12.0, 2),
+                  "win_ok": t_wok, "active_windows": aw, "tight_inliers": t_inl, "post_inliers": l_inl,
+                  "median_residual_ms": t_res, "label": labels[mode] if tier < 2 else ""})
+    return model
+
+
+def _stream_lock_significance(ref_data, new_starts, tol):
+    """How far the matched-cue count stands above the same subtitle shifted 20-240 s away (false-lock guard)."""
+    inl0 = _evaluate_transform_windows(ref_data, new_starts, lambda t: t, tol=tol)[0]
+    nulls = []
+    for d in (-240, -173, -121, -83, -47, -23, 23, 47, 83, 121, 173, 240):
+        nulls.append(_evaluate_transform_windows(ref_data, [t + d for t in new_starts], lambda t: t, tol=tol)[0])
+    mean = sum(nulls) / len(nulls)
+    std = (sum((x - mean) ** 2 for x in nulls) / len(nulls)) ** 0.5
+    return inl0, (inl0 - mean) / max(1.0, std), max(nulls)
+
+
+def _demote_if_insignificant(model, ref_data, sub_cues, tol):
+    if not model or model.get("tier", 2) == 2:
+        return model
+    fn = _model_transform_fn(model)
+    new_starts = [fn(c[0]) for c in sub_cues]
+    inl0, z, null_max = _stream_lock_significance(ref_data, new_starts, tol)
+    is_audio = (ref_data or {}).get("source") == "audio"
+    min_ratio = 0.40 if is_audio else 0.55
+    srt_sorted = sorted(new_starts)
+    w_ok, aw = 0, 0
+    for ws, we in (ref_data.get("windows") or []):
+        ref_w = [r for r in ref_data.get("times") or [] if ws <= r <= we]
+        if len(ref_w) < 2:
+            continue
+        aw += 1
+        hit = sum(1 for r in ref_w if abs(_nearest_sorted_val(srt_sorted, r) - r) <= tol)
+        if hit / float(len(ref_w)) >= min_ratio:
+            w_ok += 1
+    model["lock_significance"] = round(z, 1)
+    model["windows_explained"] = f"{w_ok}/{aw}"
+    # text/PGS: every sampled window but one must agree; audio (noisier): all of them, with a higher bar
+    need_w = aw if (is_audio or aw < 3) else aw - 1
+    if z < (5.0 if is_audio else 4.0) or inl0 < null_max + 2 or w_ok < need_w:
+        model = dict(model, tier=2, label="", demoted="weak_lock")
+    return model
+
+
+def solve_stream_sync_best(ref_data, sub_cues):
+    """
+    Runs the legacy multi-window solver AND the built-in engine, rejects any result that is not statistically
+    significant (a wrong shift is worse than no shift), and keeps whichever matches more reference cues.
+    """
+    if ref_data and ref_data.get("source") == "sub":
+        ref_data = dict(ref_data, source="text")
+    tol_sig = 0.35 if (ref_data or {}).get("source") == "audio" else 0.25
+    legacy = _solve_stream_sync_model(ref_data, sub_cues)
+    if legacy.get("mode") != "none":
+        legacy = _demote_if_insignificant(legacy, ref_data, sub_cues, tol_sig)
+    try:
+        bi = solve_stream_sync_builtin(ref_data, sub_cues)
+        if bi:
+            bi = _demote_if_insignificant(bi, ref_data, sub_cues, tol_sig)
+    except Exception:
+        bi = None
+    if not bi or bi.get("tier", 2) == 2:
+        return legacy
+    is_audio = (ref_data or {}).get("source") == "audio"
+    tol = 0.35 if is_audio else 0.25
+    fn_l = _model_transform_fn(legacy) if legacy.get("tier", 2) in (0, 1) else (lambda t: t)
+    l_inl, l_wok, _, l_res = _evaluate_transform_windows(ref_data, [fn_l(c[0]) for c in sub_cues], lambda t: t, tol=tol)
+    b_inl, b_wok, b_res = bi["tight_inliers"], bi["win_ok"], bi["median_residual_ms"]
+    if legacy.get("tier", 2) == 2 or b_inl >= l_inl + 2 or (b_inl >= l_inl and b_wok >= l_wok and (b_res or 999) + 40 < (l_res or 999)):
+        return bi
+    return legacy
 
 def solve_and_apply_stream_sync(sub_paths, ref_data):
     """
@@ -2742,7 +3535,7 @@ def solve_and_apply_stream_sync(sub_paths, ref_data):
 
         cleaned_text = fix_arabic_rtl_text(raw_text)
         cues = _parse_srt_all_cues_from_text(cleaned_text)
-        model = _solve_stream_sync_model(ref_data, cues) if (ref_data and ref_data.get("times")) else dict(empty_model)
+        model = solve_stream_sync_best(ref_data, cues) if (ref_data and ref_data.get("times")) else dict(empty_model)
         entries.append({
             "path": sp,
             "unreadable": False,
@@ -2805,7 +3598,7 @@ def solve_and_apply_stream_sync(sub_paths, ref_data):
                         )
                         if not needs_rescue:
                             continue
-                        dense_model = _solve_stream_sync_model(dense_ref, ent["cues"])
+                        dense_model = solve_stream_sync_best(dense_ref, ent["cues"])
                         d_aw = max(1, dense_model.get("active_windows", 0))
                         if (
                             dense_model.get("tier") in (0, 1)
@@ -2871,7 +3664,8 @@ def smart_fetch_subtitles(query, imdb_id=None, output_dir=None, video_filename=N
         output_dir = DEFAULT_SUBS_DIR
     os.makedirs(output_dir, exist_ok=True)
 
-    video_stem = os.path.splitext(os.path.basename(video_filename))[0] if video_filename else re.sub(r'[\\/*?:"<>|]', '', query).strip()
+    raw_stem = os.path.splitext(os.path.basename(video_filename))[0] if video_filename else query
+    video_stem = re.sub(r'[\\/*?:"<>|]', '_', raw_stem).strip(" .") or "subtitle"
 
     search_res = search_all_subtitles(query, imdb_id=imdb_id, lang="ar", release_type=release_type, season=season, episode=episode)
     ranked = search_res.get("ranked_subtitles", [])
@@ -3169,8 +3963,8 @@ def mux_subtitle_into_video(video_path, subtitle_items, output_path=None, replac
                     pass
 
     # Fallback: ffmpeg lossless remux into MKV
-    ffmpeg_bin = shutil.which("ffmpeg") or "ffmpeg"
-    ffprobe_bin = shutil.which("ffprobe") or "ffprobe"
+    ffmpeg_bin = _ff_bin("ffmpeg")
+    ffprobe_bin = _ff_bin("ffprobe")
     existing_sub_count = 0
     try:
         pr = subprocess.run(
@@ -3262,6 +4056,8 @@ def sync_all_and_mux(video_path, subtitle_items, mux_into_mkv=True):
                 label_synced = f"{label} (Synced {shift_s:+.1f}s)"
             else:
                 label_synced = label
+            if not sync_res.get("verified_matched", tool_u == "already_matched"):
+                label_synced = f"{label_synced} (unverified)"
             synced_results.append({
                 "file_path": sub_path,
                 "track_label": label_synced,
@@ -3364,14 +4160,16 @@ def sync_all_and_mux(video_path, subtitle_items, mux_into_mkv=True):
     }
 
 
-def watch_and_sync_video(target_video_path, manifest_or_sub_paths, timeout_minutes=180):
+def watch_and_sync_video(target_video_path, manifest_or_sub_paths, timeout_minutes=1440):
     """
-    Waits in the background for Aria2 to finish downloading target_video_path (no .aria2 file + stable size),
-    then automatically runs alass timing synchronization on all downloaded subtitles, verifies sync, and muxes them!
+    Runs detached after a download starts. Waits until Aria2 finishes target_video_path (no .aria2 file + stable
+    size), then syncs + verifies every downloaded subtitle and muxes them. If no subtitles were available when the
+    download started, it falls back to auto_process (embedded check, fresh SubSource/SubDL search, audio sync).
+    Gives up after timeout_minutes, or after 30 minutes with neither the video nor its .aria2 file (cancelled).
     """
-    max_checks = (timeout_minutes * 60) // 6
     aria2_ctl = f"{target_video_path}.aria2"
     log_path = os.path.join(os.path.dirname(target_video_path) or ".", f".{os.path.basename(target_video_path)}.sync.log")
+    t_start = time.time()
 
     def _log(msg):
         try:
@@ -3380,127 +4178,958 @@ def watch_and_sync_video(target_video_path, manifest_or_sub_paths, timeout_minut
         except Exception:
             pass
 
+    def _load_items():
+        if isinstance(manifest_or_sub_paths, str) and manifest_or_sub_paths.endswith(".json"):
+            items = []
+            if os.path.exists(manifest_or_sub_paths):
+                try:
+                    with open(manifest_or_sub_paths, "r", encoding="utf-8") as mf:
+                        items = json.load(mf) or []
+                except Exception:
+                    items = []
+                try:
+                    os.remove(manifest_or_sub_paths)
+                except Exception:
+                    pass
+            return items
+        if isinstance(manifest_or_sub_paths, str):
+            return [p.strip() for p in manifest_or_sub_paths.split("|") if p.strip()]
+        return list(manifest_or_sub_paths or [])
+
     _log(f"Watcher started for: {target_video_path}")
+    marker = _pending_marker(target_video_path)
+    try:
+        with open(marker, "w", encoding="utf-8") as mk:
+            mk.write(str(os.getpid()))
+        if sys.platform == "win32":
+            subprocess.run(["attrib", "+h", marker], capture_output=True)
+    except Exception:
+        pass
+    try:
+        return _watch_and_sync_loop(target_video_path, aria2_ctl, log_path, t_start, timeout_minutes, _log, _load_items)
+    finally:
+        try:
+            os.remove(marker)
+        except Exception:
+            pass
+
+
+def _watch_and_sync_loop(target_video_path, aria2_ctl, log_path, t_start, timeout_minutes, _log, _load_items):
+    last_seen_activity = time.time()
     prev_size = -1
-    stable_hits = 0
-
-    for _ in range(max_checks):
+    while time.time() - t_start < timeout_minutes * 60:
         time.sleep(6)
-        if os.path.exists(target_video_path) and not os.path.exists(aria2_ctl):
+        video_exists = os.path.exists(target_video_path)
+        if video_exists or os.path.exists(aria2_ctl):
+            last_seen_activity = time.time()
+        elif time.time() - last_seen_activity > 30 * 60:
+            _log("Download seems cancelled (no video and no .aria2 for 30 min). Exiting.")
+            return {"error": True, "message": "Download cancelled or moved"}
+        if not video_exists or os.path.exists(aria2_ctl):
+            continue
+        try:
+            cur_size = os.path.getsize(target_video_path)
+        except OSError:
+            continue
+        if cur_size < 30 * 1024 * 1024 or cur_size != prev_size:
+            prev_size = cur_size
+            continue
+
+        _log(f"Download complete ({cur_size} bytes). Syncing subtitles...")
+        sub_items = [it for it in _load_items() if (isinstance(it, dict) and os.path.exists(it.get("file_path") or it.get("path") or "")) or (isinstance(it, str) and os.path.exists(it))]
+        try:
+            if sub_items:
+                res = sync_all_and_mux(target_video_path, sub_items, mux_into_mkv=True)
+                ok = (res.get("mux_result") or {}).get("success") or res.get("fallback_companion_sub")
+            else:
+                _log("No pre-fetched subtitles: running auto_process (embedded check + fetch + audio sync)")
+                res = auto_process(target_video_path, None, fetch_if_missing=True, mux=True, quiet=True)
+                ok = res.get("success")
+        except Exception as e:
+            res, ok = {"error": True, "message": str(e)}, False
+        try:
+            st = _load_state(os.path.dirname(target_video_path))
+            st["videos"].setdefault(os.path.basename(target_video_path), {})["auto_done"] = True
+            _save_state(os.path.dirname(target_video_path), st)
+        except Exception:
+            pass
+        if ok:
             try:
-                cur_size = os.path.getsize(target_video_path)
-                if cur_size > 30 * 1024 * 1024:
-                    if cur_size == prev_size:
-                        stable_hits += 1
-                    else:
-                        stable_hits = 0
-                    prev_size = cur_size
-                    if stable_hits < 1:
-                        continue
-
-                    _log(f"Download complete ({cur_size} bytes). Starting sync_all_and_mux...")
-                    sub_items = []
-                    if isinstance(manifest_or_sub_paths, str) and manifest_or_sub_paths.endswith(".json") and os.path.exists(manifest_or_sub_paths):
-                        with open(manifest_or_sub_paths, "r", encoding="utf-8") as mf:
-                            sub_items = json.load(mf)
-                        try:
-                            os.remove(manifest_or_sub_paths)
-                        except Exception:
-                            pass
-                    elif isinstance(manifest_or_sub_paths, str):
-                        sub_items = [p.strip() for p in manifest_or_sub_paths.split("|") if p.strip()]
-                    else:
-                        sub_items = manifest_or_sub_paths
-
-                    res = sync_all_and_mux(target_video_path, sub_items, mux_into_mkv=True)
-                    if (res.get("mux_result") or {}).get("success") or res.get("fallback_companion_sub"):
-                        try:
-                            if os.path.exists(log_path):
-                                os.remove(log_path)
-                        except Exception:
-                            pass
-                    else:
-                        _log(f"sync_all_and_mux finished: {json.dumps(res, ensure_ascii=False)}")
-                    return res
-            except OSError as e:
-                _log(f"OSError while checking file: {e}")
-                continue
+                if os.path.exists(log_path):
+                    os.remove(log_path)
+            except Exception:
+                pass
+        else:
+            _log(f"Finished with problems: {json.dumps(res, ensure_ascii=False, default=str)[:4000]}")
+        return res
     _log("Timeout waiting for video download completion")
     return {"error": True, "message": "Timeout waiting for video download completion"}
 
 
+# ==========================================
+# Zero-Effort Mode: auto (one movie) + watch-folder (every movie you download)
+# ==========================================
+VIDEO_EXTS = (".mkv", ".mp4", ".avi", ".m4v", ".mov", ".ts", ".m2ts", ".wmv", ".webm", ".mpg", ".mpeg")
+SUB_INPUT_EXTS = (".srt", ".ass", ".ssa", ".vtt", ".sub", ".txt", ".zip")
+INCOMPLETE_EXTS = (".aria2", ".part", ".crdownload", ".!qb", ".!ut", ".partial", ".download", ".tmp", ".bc!")
+_OUR_MARKERS = (".synced.", ".orig_cand", ".builtin.", ".work.", ".ref_eng", "._cand_", ".alass", ".lapse.",
+                ".ffsubsync.", ".autosubsync.", ".math.", ".fps_pre", ".shifted.", ".mux_temp")
+STATE_FILE_NAME = ".subsync_state.json"
+BACKUP_DIR_NAME = "_subs_backup"
+
+
+def parse_release_name(name):
+    """'The.Movie.2023.1080p.WEB-DL.x264-GRP.mkv' -> {'title': 'The Movie', 'year': 2023, 'season': None, 'episode': None}."""
+    stem = os.path.splitext(os.path.basename(name or ""))[0]
+    s = re.sub(r"[._]+", " ", stem)
+    s = re.sub(r"^\s*\[[^\]]*\]\s*", "", s)  # leading [Group]
+    season = episode = year = None
+    cut = len(s)
+    m = re.search(r"\b[Ss](\d{1,2})\s?[Ee](\d{1,3})\b", s) or re.search(r"\b(\d{1,2})x(\d{2,3})\b", s)
+    if m:
+        season, episode = int(m.group(1)), int(m.group(2))
+        cut = min(cut, m.start())
+    else:
+        ms = re.search(r"\b(?:[Ss]eason\s?|[Ss])(\d{1,2})\b", s)
+        if ms:
+            season = int(ms.group(1))
+            cut = min(cut, ms.start())
+    my = None
+    for my_c in re.finditer(r"(?:\(|\b)((?:19|20)\d{2})(?:\)|\b)", s):
+        if my_c.start() > 0:
+            my = my_c
+    if my:
+        year = int(my.group(1))
+        cut = min(cut, my.start())
+    mq = re.search(r"\b(2160p|1080p|720p|480p|4k|uhd|bluray|blu ray|bdrip|brrip|web dl|webrip|web|hdtv|dvdrip|remux|x264|x265|h 264|h 265|hevc|proper|repack)\b", s, re.I)
+    if mq:
+        cut = min(cut, mq.start())
+    title = re.sub(r"[\s\-\(\[]+$", "", s[:cut]).strip() or s.strip()
+    return {"title": title, "year": year, "season": season, "episode": episode}
+
+
+def _episode_key(name):
+    s = os.path.basename(name or "")
+    m = re.search(r"(?:^|[^a-z0-9])s(\d{1,2})[ ._\-]*e(\d{1,3})(?:[^0-9]|$)", s, re.I) or re.search(r"(?:^|[^0-9])(\d{1,2})x(\d{2,3})(?:[^0-9]|$)", s, re.I)
+    return (int(m.group(1)), int(m.group(2))) if m else None
+
+
+def _norm_name(s):
+    s = os.path.splitext(os.path.basename(s))[0].lower()
+    s = re.sub(r"\.(ar|ara|arabic|en|eng|english)$", "", s)
+    return re.sub(r"[^a-z0-9؀-ۿ]+", " ", s).strip()
+
+
+def _name_match_score(video_path, sub_name):
+    import difflib
+    ve, se = _episode_key(video_path), _episode_key(sub_name)
+    if ve and se and ve != se:
+        return -1.0
+    score = difflib.SequenceMatcher(None, _norm_name(video_path), _norm_name(sub_name)).ratio()
+    if ve and se and ve == se:
+        score += 1.0
+    return score
+
+
+def _file_md5(path):
+    try:
+        with open(path, "rb") as f:
+            return hashlib.md5(f.read()).hexdigest()
+    except Exception:
+        return ""
+
+
+def _file_sig(path):
+    try:
+        st = os.stat(path)
+        return f"{os.path.basename(path)}|{st.st_size}|{int(st.st_mtime)}"
+    except OSError:
+        return ""
+
+
+def _load_state(folder):
+    p = os.path.join(folder, STATE_FILE_NAME)
+    try:
+        with open(p, "r", encoding="utf-8") as f:
+            st = json.load(f)
+            st.setdefault("outputs_md5", [])
+            st.setdefault("videos", {})
+            return st
+    except Exception:
+        return {"outputs_md5": [], "videos": {}}
+
+
+def _save_state(folder, state):
+    p = os.path.join(folder, STATE_FILE_NAME)
+    try:
+        state["outputs_md5"] = state.get("outputs_md5", [])[-500:]
+        with open(p, "w", encoding="utf-8") as f:
+            json.dump(state, f, ensure_ascii=False, indent=1)
+        if sys.platform == "win32":
+            subprocess.run(["attrib", "+h", p], capture_output=True)
+    except Exception:
+        pass
+
+
+def is_download_complete(path):
+    low = path.lower()
+    if low.endswith(INCOMPLETE_EXTS):
+        return False
+    for ext in INCOMPLETE_EXTS:
+        if os.path.exists(path + ext) or os.path.exists(path + ext.upper()):
+            return False
+    try:
+        with open(path, "rb"):
+            pass
+    except Exception:
+        return False
+    return True
+
+
+def _expand_zip_subs(zip_path, video_path, tmp_dir):
+    out = []
+    try:
+        z = zipfile.ZipFile(zip_path)
+    except Exception:
+        return out
+    entries = []
+    for info in z.infolist():
+        name = info.filename
+        if info.flag_bits & 0x800 == 0:  # legacy cp437 names -> try real encoding
+            try:
+                raw = name.encode("cp437")
+                for enc in ("utf-8", "cp1256"):
+                    try:
+                        name = raw.decode(enc)
+                        break
+                    except UnicodeDecodeError:
+                        continue
+            except Exception:
+                pass
+        if name.lower().endswith((".srt", ".ass", ".ssa", ".vtt", ".sub")) and not name.startswith("__MACOSX") and not os.path.basename(name).startswith("."):
+            entries.append((info, name))
+    scored = [(_name_match_score(video_path, n), info, n) for info, n in entries]
+    scored = [x for x in scored if x[0] >= 0]
+    scored.sort(key=lambda x: -x[0])
+    for i, (_, info, name) in enumerate(scored[:4]):
+        dst = os.path.join(tmp_dir, f"zip{len(os.listdir(tmp_dir))}_{i}{os.path.splitext(name)[1].lower()}")
+        try:
+            with open(dst, "wb") as f:
+                f.write(z.read(info))
+            out.append(dst)
+        except Exception:
+            pass
+    return out
+
+
+def find_local_subtitles(video_path, state=None, tmp_dir=None):
+    """Finds subtitle files that belong to the video: same folder or a Subs/Subtitles subfolder, any name/format."""
+    v_dir = os.path.dirname(os.path.abspath(video_path))
+    state = state or _load_state(v_dir)
+    ours = set(state.get("outputs_md5", []))
+    try:
+        videos_here = [f for f in os.listdir(v_dir) if f.lower().endswith(VIDEO_EXTS)]
+    except Exception:
+        videos_here = []
+    search_dirs = [v_dir]
+    try:
+        for d in os.listdir(v_dir):
+            if d.lower() in ("subs", "sub", "subtitles", "subtitle", "ترجمة", "الترجمة") and os.path.isdir(os.path.join(v_dir, d)):
+                search_dirs.append(os.path.join(v_dir, d))
+    except Exception:
+        pass
+    found = []
+    for d in search_dirs:
+        try:
+            names = os.listdir(d)
+        except Exception:
+            continue
+        for f in names:
+            p = os.path.join(d, f)
+            low = f.lower()
+            if not os.path.isfile(p) or not low.endswith(SUB_INPUT_EXTS):
+                continue
+            if any(mk in low for mk in _OUR_MARKERS) or f == STATE_FILE_NAME:
+                continue
+            try:
+                if os.path.getsize(p) > 25 * 1024 * 1024 or os.path.getsize(p) < 200:
+                    continue
+            except OSError:
+                continue
+            score = _name_match_score(video_path, f)
+            if score < 0:
+                continue
+            if len(videos_here) > 1 and score < 0.45 and d == v_dir:
+                continue  # belongs to another video in the same folder
+            if low.endswith(".zip"):
+                if tmp_dir:
+                    for zp in _expand_zip_subs(p, video_path, tmp_dir):
+                        found.append((score, p, zp))
+                else:
+                    found.append((score, p, p))
+                continue
+            if _file_md5(p) in ours:
+                continue  # one of our own outputs
+            if low.endswith((".txt", ".sub")) and len(parse_subtitle_cues(read_subtitle_text(p))) < 10:
+                continue  # VobSub .sub / random text
+            found.append((score, p, p))
+    found.sort(key=lambda x: -x[0])
+    return [{"source": src, "path": real} for _, src, real in found]
+
+
+def auto_process(video_path, sub_paths=None, fetch_if_missing=True, mux=False, max_subs=3, quiet=False):
+    """
+    One call = ready to watch:
+      - uses the subtitles you give, or finds them next to the movie (any name / format / zip),
+      - otherwise downloads the best Arabic subtitles from SubSource / SubDL (needs API keys in the config),
+      - syncs every one of them with verification and writes <movie>.ar.srt next to the movie
+        (extra versions as <movie>.ar.2.srt ...), which every player loads automatically,
+      - optional: embeds them into the MKV (--mux).
+    """
+    import tempfile
+    say = (lambda m: None) if quiet else _say
+    video_path = os.path.abspath(video_path)
+    if not os.path.exists(video_path):
+        return {"success": False, "message": f"الفلم غير موجود: {video_path}"}
+    v_dir = os.path.dirname(video_path)
+    v_stem = os.path.splitext(os.path.basename(video_path))[0]
+    state = _load_state(v_dir)
+    vstate = state["videos"].setdefault(os.path.basename(video_path), {})
+    tmp_dir = tempfile.mkdtemp(prefix="subsync_")
+    say(f"🎬 {os.path.basename(video_path)}")
+
+    try:
+        candidates = []  # (path_to_sync, label, origin_path)
+        if sub_paths:
+            for sp in sub_paths:
+                sp = os.path.abspath(sp)
+                if not os.path.exists(sp):
+                    continue
+                if sp.lower().endswith(".zip"):
+                    for zp in _expand_zip_subs(sp, video_path, tmp_dir):
+                        candidates.append((zp, None, sp))
+                else:
+                    candidates.append((sp, None, sp))
+        else:
+            for item in find_local_subtitles(video_path, state, tmp_dir):
+                candidates.append((item["path"], None, item["source"]))
+
+        if not candidates:
+            emb = check_embedded_arabic_sub(video_path)
+            if emb.get("has_embedded_arabic"):
+                vstate["auto_done"] = True
+                _save_state(v_dir, state)
+                say("✅ الفلم فيه ترجمة عربية مدمجة أصلاً، ما يحتاج شي.")
+                return {"success": True, "status": "EMBEDDED_ARABIC_PRESENT", "tracks": emb.get("arabic_tracks")}
+            if fetch_if_missing:
+                info = parse_release_name(video_path)
+                say(f"🔎 ما لقيت ترجمة بجانب الفلم، أبحث في SubSource و SubDL عن: {info['title']}"
+                    + (f" S{info['season']:02d}E{info['episode']:02d}" if info.get("episode") else ""))
+                fetch_dir = os.path.join(tmp_dir, "fetched")
+                fr = smart_fetch_subtitles(info["title"], output_dir=fetch_dir, video_filename=os.path.basename(video_path),
+                                           release_type=v_stem, season=info.get("season"), episode=info.get("episode"),
+                                           max_translators=2)
+                for d in fr.get("downloaded", []):
+                    candidates.append((d["file_path"], d.get("track_label"), None))
+                if not candidates:
+                    say(f"⚠️ {fr.get('message') or 'ما حصلت ترجمة مناسبة'}")
+            vstate["auto_done"] = True
+            _save_state(v_dir, state)
+
+        if not candidates:
+            return {"success": False, "message": "ما لقيت أي ترجمة لهذا الفلم. حط ملف الترجمة بجانبه (أي اسم) وشغّل الأمر مرة ثانية."}
+
+        # Arabic first, then the best name match (already ordered)
+        def _lang_of(p):
+            return detect_subtitle_language(read_subtitle_text(p))
+        langs = {c[0]: _lang_of(c[0]) for c in candidates}
+        candidates.sort(key=lambda c: 0 if langs[c[0]] == "ar" else 1)
+        candidates = candidates[:max_subs]
+
+        say("⏱️ أجهز مرجع التوقيت من الفلم...")
+        ref = extract_embedded_reference_sub(video_path, out_path=os.path.join(tmp_dir, "ref.ref_eng.srt"))
+        if ref:
+            say("   ✔ لقيت ترجمة مدمجة في الفلم، بستخدمها كمرجع دقيق")
+        else:
+            say("   🎧 ما فيه ترجمة مدمجة؛ بحلل صوت الفلم وأزامن عليه (أول مرة تاخذ دقيقة تقريباً)")
+
+        results = []
+        for i, (sp, label, origin) in enumerate(candidates, 1):
+            say(f"🔄 أزامن ({i}/{len(candidates)}): {os.path.basename(origin or sp)}")
+            in_copy = os.path.join(tmp_dir, f"in_{i}{os.path.splitext(sp)[1] or '.srt'}")
+            shutil.copy2(sp, in_copy)
+            out_tmp = os.path.join(tmp_dir, f"out_{i}.srt")
+            r = sync_subtitle_with_alass(video_path, in_copy, out_tmp, ref_sub_path=ref)
+            if not r.get("success"):
+                say(f"   ✖ {r.get('message')}")
+                continue
+            r["lang"] = langs.get(sp, "ar")
+            r["label"] = label
+            r["origin"] = origin
+            q = (abs(r.get("post_offset_seconds") or 0) + (r.get("post_drift_seconds") or 0))
+            r["_rank"] = (0 if r.get("verified_matched") else 1, 0 if r["lang"] == "ar" else 1, q, -(r.get("speech_precision") or 0))
+            results.append(r)
+            if r.get("verified_matched"):
+                say(f"   ✔ {r.get('message')} | الإزاحة {r.get('shift_seconds', 0):+.2f}s")
+            else:
+                say(f"   ⚠ {r.get('message')}")
+
+        if not results:
+            return {"success": False, "message": "تعذرت مزامنة الترجمات الموجودة"}
+        results.sort(key=lambda r: r["_rank"])
+
+        # Write outputs next to the movie (back up any foreign file we would overwrite)
+        outputs = []
+        count_by_lang = Counter()
+        for r in results:
+            lang = r["lang"]
+            count_by_lang[lang] += 1
+            n = count_by_lang[lang]
+            target = os.path.join(v_dir, f"{v_stem}.{lang}.srt" if n == 1 else f"{v_stem}.{lang}.{n}.srt")
+            if os.path.exists(target) and _file_md5(target) not in set(state["outputs_md5"]):
+                bdir = os.path.join(v_dir, BACKUP_DIR_NAME)
+                os.makedirs(bdir, exist_ok=True)
+                shutil.copy2(target, os.path.join(bdir, f"{time.strftime('%Y%m%d-%H%M%S')}_{os.path.basename(target)}"))
+            shutil.move(r["output_file"], target)
+            state["outputs_md5"].append(_file_md5(target))
+            r["final_file"] = target
+            lbl = r.get("label") or ("Arabic" if lang == "ar" else "English")
+            if r.get("verified_matched") is False:
+                lbl += " (unverified)"
+            outputs.append({"file_path": target, "track_label": lbl, "verified": r.get("verified_matched")})
+
+        seen = set(vstate.get("seen", []))
+        for _, _, origin in candidates:
+            if origin:
+                seen.add(_file_sig(origin))
+        for o in outputs:
+            seen.add(_file_sig(o["file_path"]))
+        vstate["seen"] = sorted(seen)[-200:]
+        vstate["auto_done"] = True
+        vstate["last_run"] = time.strftime("%Y-%m-%d %H:%M:%S")
+        _save_state(v_dir, state)
+
+        mux_res = None
+        if mux:
+            say("📦 أدمج الترجمة داخل ملف MKV...")
+            mux_res = mux_subtitle_into_video(video_path, outputs, replace_original=True)
+            if mux_res.get("success"):
+                for o in outputs:
+                    try:
+                        os.remove(o["file_path"])
+                    except Exception:
+                        pass
+                say("   ✔ تم الدمج")
+            else:
+                say(f"   ⚠ ما تم الدمج: {mux_res.get('message')} (الترجمة موجودة بجانب الفلم)")
+
+        best_r = results[0]
+        warn = "" if best_r.get("verified_matched") else "  (⚠ التحقق غير مكتمل)"
+        say("")
+        if mux_res and mux_res.get("success"):
+            say(f"✅ جاهز للمشاهدة: الترجمة مدمجة داخل {os.path.basename(mux_res.get('output_file') or video_path)}{warn}")
+        else:
+            say(f"✅ جاهز للمشاهدة: {os.path.basename(best_r['final_file'])}{warn}")
+        return {
+            "success": True,
+            "video": video_path,
+            "primary_subtitle": best_r["final_file"],
+            "outputs": outputs,
+            "results": [{k: v for k, v in r.items() if not k.startswith("_")} for r in results],
+            "mux_result": mux_res,
+        }
+    finally:
+        shutil.rmtree(tmp_dir, ignore_errors=True)
+
+
+def _scan_videos(folder, max_depth=3):
+    folder = os.path.abspath(folder)
+    base_depth = folder.rstrip("\\/").count(os.sep)
+    for root, dirs, files in os.walk(folder):
+        if root.count(os.sep) - base_depth >= max_depth:
+            dirs[:] = []
+        dirs[:] = [d for d in dirs if not d.startswith(".") and d != BACKUP_DIR_NAME]
+        for f in files:
+            low = f.lower()
+            if low.endswith(VIDEO_EXTS) and "sample" not in low and ".mux_temp" not in low:
+                p = os.path.join(root, f)
+                try:
+                    if os.path.getsize(p) >= 50 * 1024 * 1024:
+                        yield p
+                except OSError:
+                    pass
+
+
+WATCH_STATE_PATH = os.path.expanduser(os.path.join("~", ".gemini", "config", "subsync_watch_state.json"))
+WATCH_LOG_PATH = os.path.expanduser(os.path.join("~", ".gemini", "config", "subsync_watch.log"))
+WATCH_CTRL_PORT = 47391
+AUTOSTART_NAME = "TorrentX-SubSync.vbs"
+_LOG_TO_FILE = {"on": False}
+
+
+def _say(msg):
+    try:
+        if sys.stderr is not None:
+            print(msg, file=sys.stderr, flush=True)
+    except Exception:
+        pass
+    if _LOG_TO_FILE["on"]:
+        try:
+            if os.path.exists(WATCH_LOG_PATH) and os.path.getsize(WATCH_LOG_PATH) > 2 * 1024 * 1024:
+                os.replace(WATCH_LOG_PATH, WATCH_LOG_PATH + ".old")
+            with open(WATCH_LOG_PATH, "a", encoding="utf-8") as lf:
+                lf.write(f"[{time.strftime('%Y-%m-%d %H:%M:%S')}] {msg}\n")
+        except Exception:
+            pass
+
+
+def default_watch_folders():
+    """Every Movies / Series / Anime folder TorrentX downloads into (all fixed drives) + Downloads\\Movies."""
+    found = []
+    roots = []
+    if sys.platform == "win32":
+        try:
+            import ctypes
+            import string
+            k32 = ctypes.windll.kernel32
+            roots = [f"{L}:\\" for L in string.ascii_uppercase if os.path.exists(f"{L}:\\") and k32.GetDriveTypeW(f"{L}:\\") == 3]
+        except Exception:
+            roots = []
+    home_dl = os.path.join(os.path.expanduser("~"), "Downloads")
+    for r in roots:
+        for sub in ("Movies", "Series", "Anime"):
+            found.append(os.path.join(r, sub))
+    for sub in ("Movies", "Series", "Anime"):
+        found.append(os.path.join(home_dl, sub))
+    found.append(DEFAULT_SUBS_DIR and os.path.dirname(DEFAULT_SUBS_DIR))
+    out, seen = [], set()
+    for f in found:
+        if f and os.path.isdir(f) and os.path.normcase(os.path.abspath(f)) not in seen:
+            seen.add(os.path.normcase(os.path.abspath(f)))
+            out.append(os.path.abspath(f))
+    return out
+
+
+def _load_watch_state():
+    try:
+        with open(WATCH_STATE_PATH, "r", encoding="utf-8") as f:
+            st = json.load(f)
+    except Exception:
+        st = {}
+    st.setdefault("initialized_folders", [])
+    st.setdefault("baseline_videos", [])
+    return st
+
+
+def _save_watch_state(st):
+    try:
+        os.makedirs(os.path.dirname(WATCH_STATE_PATH), exist_ok=True)
+        st["baseline_videos"] = st.get("baseline_videos", [])[-20000:]
+        with open(WATCH_STATE_PATH, "w", encoding="utf-8") as f:
+            json.dump(st, f, ensure_ascii=False)
+    except Exception:
+        pass
+
+
+def _pending_marker(video_path):
+    return os.path.join(os.path.dirname(video_path), f".{os.path.basename(video_path)}.subsync_pending")
+
+
+def _has_fresh_pending_marker(video_path, max_age_h=26):
+    m = _pending_marker(video_path)
+    try:
+        return os.path.exists(m) and (time.time() - os.path.getmtime(m)) < max_age_h * 3600
+    except OSError:
+        return False
+
+
+def _start_control_server(stop_event, status):
+    """Single-instance lock + tiny local control channel ('stop' / 'status') on 127.0.0.1."""
+    import socket
+    srv = socket.socket(socket.AF_INET, socket.SOCK_STREAM)
+    try:
+        srv.bind(("127.0.0.1", WATCH_CTRL_PORT))
+    except OSError:
+        srv.close()
+        return None
+    srv.listen(4)
+    srv.settimeout(1.0)
+
+    def _loop():
+        while not stop_event.is_set():
+            try:
+                conn, _ = srv.accept()
+            except Exception:
+                continue
+            try:
+                conn.settimeout(2.0)
+                cmd = conn.recv(64).decode("utf-8", "ignore").strip().lower()
+                if cmd == "stop":
+                    conn.sendall(b'{"stopping": true}')
+                    stop_event.set()
+                else:
+                    conn.sendall(json.dumps(status, ensure_ascii=False, default=str).encode("utf-8"))
+            except Exception:
+                pass
+            finally:
+                try:
+                    conn.close()
+                except Exception:
+                    pass
+        try:
+            srv.close()
+        except Exception:
+            pass
+    import threading
+    threading.Thread(target=_loop, daemon=True).start()
+    return srv
+
+
+def _send_watch_command(cmd):
+    import socket
+    try:
+        with socket.create_connection(("127.0.0.1", WATCH_CTRL_PORT), timeout=3) as c:
+            c.sendall(cmd.encode("utf-8"))
+            data = c.recv(65536).decode("utf-8", "ignore")
+            try:
+                return json.loads(data)
+            except Exception:
+                return {"reply": data}
+    except Exception:
+        return None
+
+
+def watch_folder(folder=None, interval=15, fetch_if_missing=True, mux=False, background=False):
+    """
+    Runs until stopped: whenever a NEW video finishes downloading in the watched folders (or a subtitle file is
+    dropped next to ANY video there), subtitles are found / downloaded, synced, verified and placed next to it.
+    folder: a path, a list of paths, or None = every TorrentX library folder on every drive.
+    Videos that already existed the first time a folder was watched are left alone unless you drop a subtitle.
+    """
+    import threading
+    if background:
+        _LOG_TO_FILE["on"] = True
+        if sys.platform == "win32" and not getattr(subprocess.Popen, "_torrentx_no_window", False):
+            # Hidden watcher: stop ffmpeg / ffprobe / mkvmerge from flashing console windows
+            _orig_init = subprocess.Popen.__init__
+
+            def _no_window_init(self, *a, **k):
+                k["creationflags"] = k.get("creationflags", 0) | 0x08000000
+                return _orig_init(self, *a, **k)
+            subprocess.Popen.__init__ = _no_window_init
+            subprocess.Popen._torrentx_no_window = True
+    folders = [folder] if isinstance(folder, str) else (list(folder) if folder else None)
+    auto_folders = folders is None
+    stop_event = threading.Event()
+    status = {"pid": os.getpid(), "started": time.strftime("%Y-%m-%d %H:%M:%S"), "folders": [], "last_action": None}
+    if _start_control_server(stop_event, status) is None:
+        _say("ℹ️ المراقب شغال مسبقاً (نسخة ثانية تعمل). استخدم watch-status أو watch-stop.")
+        return {"already_running": True}
+
+    def _refresh_folders():
+        fl = default_watch_folders() if auto_folders else [os.path.abspath(f) for f in folders if os.path.isdir(f)]
+        status["folders"] = fl
+        return fl
+
+    wst = _load_watch_state()
+    baseline = set(wst["baseline_videos"])
+
+    def _init_new_folders(fl):
+        changed = False
+        for fd in fl:
+            key = os.path.normcase(fd)
+            if key in wst["initialized_folders"]:
+                continue
+            n_vid = 0
+            for v in _scan_videos(fd):
+                baseline.add(os.path.normcase(v))
+                n_vid += 1
+                # existing subtitles next to old videos are not "new"
+                try:
+                    st = _load_state(os.path.dirname(v))
+                    vs = st["videos"].setdefault(os.path.basename(v), {})
+                    seen = set(vs.get("seen", []))
+                    for it in find_local_subtitles(v, st):
+                        seen.add(_file_sig(it["source"]))
+                    vs["seen"] = sorted(seen)[-200:]
+                    vs["auto_done"] = True
+                    _save_state(os.path.dirname(v), st)
+                except Exception:
+                    pass
+            wst["initialized_folders"].append(key)
+            changed = True
+            _say(f"   📚 {fd}: {n_vid} فلم/حلقة موجودة مسبقاً (لن تُلمس إلا إذا أضفت لها ترجمة)")
+        if changed:
+            wst["baseline_videos"] = sorted(baseline)
+            _save_watch_state(wst)
+
+    fl = _refresh_folders()
+    _say("👀 مراقب الترجمة التلقائي يعمل على:")
+    for fd in fl:
+        _say(f"   • {fd}")
+    if not fl:
+        _say("   (لا توجد مجلدات بعد؛ سأتحقق كل دقيقة)")
+    _init_new_folders(fl)
+    _say("   أي فلم/حلقة جديدة يكتمل تحميلها، أو أي ترجمة تحطها بجانب فلم → تتزامن تلقائياً.")
+
+    sizes = {}
+    loops = 0
+    while not stop_event.is_set():
+        try:
+            loops += 1
+            if loops % max(1, int(60 / max(1, interval))) == 0:
+                new_fl = _refresh_folders()
+                if new_fl != fl:
+                    fl = new_fl
+                    _init_new_folders(fl)
+            for fd in fl:
+                for video in _scan_videos(fd):
+                    if stop_event.is_set():
+                        break
+                    if not is_download_complete(video) or _has_fresh_pending_marker(video):
+                        continue  # still downloading, or the per-download watcher owns it
+                    try:
+                        size = os.path.getsize(video)
+                    except OSError:
+                        continue
+                    prev = sizes.get(video)
+                    sizes[video] = size
+                    if prev != size:
+                        continue
+                    v_dir = os.path.dirname(video)
+                    state = _load_state(v_dir)
+                    vstate = state["videos"].get(os.path.basename(video), {})
+                    seen = set(vstate.get("seen", []))
+                    local = find_local_subtitles(video, state)
+                    new_subs = [it["path"] for it in local if _file_sig(it["source"]) not in seen and not it["source"].lower().endswith(".zip")]
+                    new_zips = [it["source"] for it in local if it["source"].lower().endswith(".zip") and _file_sig(it["source"]) not in seen]
+                    todo = new_subs + sorted(set(new_zips))
+                    is_old = os.path.normcase(video) in baseline
+                    if todo:
+                        status["last_action"] = f"{time.strftime('%H:%M:%S')} sync {os.path.basename(video)}"
+                        auto_process(video, todo, fetch_if_missing=False, mux=mux)
+                    elif not vstate.get("auto_done") and not is_old:
+                        status["last_action"] = f"{time.strftime('%H:%M:%S')} auto {os.path.basename(video)}"
+                        auto_process(video, None, fetch_if_missing=fetch_if_missing, mux=mux)
+                        st2 = _load_state(v_dir)
+                        st2["videos"].setdefault(os.path.basename(video), {})["auto_done"] = True
+                        _save_state(v_dir, st2)
+        except KeyboardInterrupt:
+            break
+        except Exception as e:
+            _say(f"⚠️ خطأ أثناء المراقبة: {e}")
+        try:
+            stop_event.wait(interval)
+        except KeyboardInterrupt:
+            break
+    stop_event.set()
+    _say("⏹️ تم إيقاف المراقب")
+    return {"stopped": True}
+
+
+def _startup_dir():
+    return os.path.join(os.environ.get("APPDATA", os.path.expanduser("~")), "Microsoft", "Windows", "Start Menu", "Programs", "Startup")
+
+
+def _pythonw_path():
+    exe = sys.executable or "python"
+    cand = os.path.join(os.path.dirname(exe), "pythonw.exe")
+    return cand if os.path.exists(cand) else exe
+
+
+def install_autostart(folders=None, mux=False):
+    """Starts the subtitle watcher hidden at every Windows sign-in (Startup folder .vbs), and starts it now."""
+    if sys.platform != "win32":
+        return {"error": True, "message": "التشغيل التلقائي مدعوم على ويندوز فقط"}
+    script = os.path.abspath(__file__)
+    args = ["watch-folder"] + (list(folders) if folders else []) + ["--background"] + (["--mux"] if mux else [])
+    cmdline = subprocess.list2cmdline([_pythonw_path(), script] + args)
+    vbs = os.path.join(_startup_dir(), AUTOSTART_NAME)
+    os.makedirs(os.path.dirname(vbs), exist_ok=True)
+    with open(vbs, "w", encoding="utf-16") as f:  # UTF-16 keeps Arabic/odd paths intact for WScript
+        f.write('Set sh = CreateObject("WScript.Shell")\r\n')
+        f.write('sh.Run "' + cmdline.replace('"', '""') + '", 0, False\r\n')
+    running = _send_watch_command("status") is not None
+    if not running:
+        try:
+            subprocess.Popen(["wscript.exe", vbs], creationflags=0x08000000, close_fds=True)
+        except Exception:
+            subprocess.Popen([_pythonw_path(), script] + args, creationflags=0x08000000 | 0x00000008, close_fds=True)
+    time.sleep(3)
+    st = _send_watch_command("status")
+    return {
+        "success": True,
+        "startup_file": vbs,
+        "running_now": bool(st),
+        "folders": (st or {}).get("folders") or (folders or default_watch_folders()),
+        "log_file": WATCH_LOG_PATH,
+        "message": "✅ مراقب الترجمة يشتغل الحين في الخلفية ومع كل تشغيل للويندوز (بدون نافذة).",
+    }
+
+
+def uninstall_autostart():
+    vbs = os.path.join(_startup_dir(), AUTOSTART_NAME)
+    removed = False
+    if os.path.exists(vbs):
+        try:
+            os.remove(vbs)
+            removed = True
+        except Exception:
+            pass
+    stopped = _send_watch_command("stop") is not None
+    return {"success": True, "startup_file_removed": removed, "running_watcher_stopped": stopped,
+            "message": "تم إلغاء التشغيل التلقائي وإيقاف المراقب." if (removed or stopped) else "لم يكن التشغيل التلقائي مفعلاً."}
+
+
+def _run_drag_and_drop(paths, mux=False, fetch=True):
+    """Handles files/folders dropped on the script (or a .bat shortcut): videos + subtitles in any order."""
+    videos, subs, folders = [], [], []
+    for p in paths:
+        p = os.path.abspath(p)
+        if os.path.isdir(p):
+            folders.append(p)
+        elif p.lower().endswith(VIDEO_EXTS):
+            videos.append(p)
+        elif p.lower().endswith(SUB_INPUT_EXTS):
+            subs.append(p)
+    for d in folders:
+        videos.extend(_scan_videos(d, max_depth=2))
+    if not videos and subs:
+        # Only a subtitle was dropped: find its movie in the same folder
+        d = os.path.dirname(subs[0])
+        cands = [os.path.join(d, f) for f in os.listdir(d) if f.lower().endswith(VIDEO_EXTS)]
+        cands.sort(key=lambda v: -_name_match_score(v, os.path.basename(subs[0])))
+        if cands:
+            videos = [cands[0]]
+    if not videos:
+        _say("ما لقيت ملف فلم. اسحب الفلم (ومعه الترجمة لو عندك) على السكربت.")
+        return []
+    out = []
+    for v in videos:
+        if len(videos) == 1:
+            use = subs or None
+        else:
+            use = [s for s in subs if _name_match_score(v, os.path.basename(s)) >= 0.45] or None
+        out.append(auto_process(v, use, fetch_if_missing=fetch, mux=mux))
+    return out
+
+
 if __name__ == "__main__":
-    if len(sys.argv) < 2:
-        print("Usage:")
-        print("  python subtitle_manager.py search <query> [imdb_id] [lang] [release_type]")
-        print("  python subtitle_manager.py smart-fetch <query> [imdb_id] [out_dir] [video_filename] [release_type]")
-        print("  python subtitle_manager.py check-embedded <video_path_or_url>")
-        print("  python subtitle_manager.py compare <video_path> <subtitle_path> [--fix]")
-        print("  python subtitle_manager.py sync <video_path> <subtitle_path> [out_path]")
-        print("  python subtitle_manager.py sync-all <video_path> <sub1|sub2|...>")
-        print("  python subtitle_manager.py watch-and-sync <video_path> <manifest_json_or_subs>")
-        print("  python subtitle_manager.py mux <video_path> <subtitle_path> [out_path]")
+    KNOWN_ACTIONS = {"auto", "watch-folder", "install-autostart", "uninstall-autostart", "watch-status", "watch-stop", "search", "smart-fetch", "check-embedded", "compare", "shift",
+                     "sync", "sync-all", "watch-and-sync", "mux"}
+    argv = sys.argv[1:]
+    flags = {a.lower() for a in argv if a.startswith("--")}
+    args = [a for a in argv if not a.startswith("--")]
+    want_mux = "--mux" in flags
+    want_fetch = "--no-fetch" not in flags
+    want_json = "--json" in flags
+
+
+    if not args:
+        print("الاستخدام الأسهل:")
+        print("  اسحب الفلم (ومعه ملف الترجمة لو عندك) على السكربت أو على SubSync-Drop.bat")
+        print("")
+        print("  python subtitle_manager.py auto <video> [sub1 sub2 ...] [--mux] [--no-fetch] [--json]")
+        print("  python subtitle_manager.py watch-folder [folder ...] [--mux] [--no-fetch] [--interval=15]   (no folder = all TorrentX folders)")
+        print("  python subtitle_manager.py install-autostart [folder ...] [--mux]   |   uninstall-autostart   |   watch-status   |   watch-stop")
+        print("")
+        print("أوامر متقدمة:")
+        print("  search <query> [imdb_id] [lang] [release_type]")
+        print("  smart-fetch <query> [imdb_id] [out_dir] [video_filename] [release_type]")
+        print("  check-embedded <video_path_or_url>")
+        print("  compare <video_path> <subtitle_path> [--fix]")
+        print("  sync <video_path> <subtitle_path> [out_path]")
+        print("  shift <subtitle_path> <seconds> [out_path]")
+        print("  sync-all <video_path> <sub1|sub2|...>")
+        print("  watch-and-sync <video_path> <manifest_json_or_subs>")
+        print("  mux <video_path> <subtitle_path> [out_path]")
         sys.exit(1)
 
-    action = sys.argv[1].lower()
-    if action == "search":
-        q = sys.argv[2]
-        imdb = sys.argv[3] if len(sys.argv) > 3 and sys.argv[3] != "none" else None
-        lng = sys.argv[4] if len(sys.argv) > 4 else "ar"
-        rel = sys.argv[5] if len(sys.argv) > 5 else None
-        res = search_all_subtitles(q, imdb_id=imdb, lang=lng, release_type=rel)
-        print(json.dumps(res, indent=2, ensure_ascii=False))
+    action = args[0].lower()
 
-    elif action == "smart-fetch" and len(sys.argv) >= 3:
-        q = sys.argv[2]
-        imdb = sys.argv[3] if len(sys.argv) > 3 and sys.argv[3] != "none" else None
-        out_d = sys.argv[4] if len(sys.argv) > 4 and sys.argv[4] != "none" else None
-        v_fn = sys.argv[5] if len(sys.argv) > 5 and sys.argv[5] != "none" else None
-        rel = sys.argv[6] if len(sys.argv) > 6 and sys.argv[6] != "none" else None
-        res = smart_fetch_subtitles(q, imdb_id=imdb, output_dir=out_d, video_filename=v_fn, release_type=rel)
-        print(json.dumps(res, indent=2, ensure_ascii=False))
+    # Drag & drop: the first argument is a real file/folder instead of a command
+    if action not in KNOWN_ACTIONS and os.path.exists(args[0]):
+        _run_drag_and_drop(args, mux=want_mux, fetch=want_fetch)
+        if sys.platform == "win32":
+            try:
+                input("\nاضغط Enter للإغلاق...")
+            except Exception:
+                pass
+        sys.exit(0)
 
-    elif action == "check-embedded" and len(sys.argv) >= 3:
-        target = sys.argv[2]
-        res = check_embedded_arabic_sub(target)
-        print(json.dumps(res, indent=2, ensure_ascii=False))
+    if action == "auto" and len(args) >= 2:
+        res = auto_process(args[1], args[2:] or None, fetch_if_missing=want_fetch, mux=want_mux)
+        if want_json:
+            print(json.dumps(res, indent=2, ensure_ascii=False, default=str))
+        elif not res.get("success"):
+            print(res.get("message"))
+        sys.exit(0 if res.get("success") else 2)
 
-    elif action == "compare" and len(sys.argv) >= 4:
-        vpath = sys.argv[2]
-        spath = sys.argv[3]
-        fix = len(sys.argv) > 4 and sys.argv[4] in ["--fix", "-f", "true", "fix"]
-        res = compare_embedded_vs_external_sub(vpath, spath, auto_fix=fix)
-        print(json.dumps(res, indent=2, ensure_ascii=False))
+    elif action == "watch-folder":
+        interval = 15
+        for f in flags:
+            if f.startswith("--interval="):
+                try:
+                    interval = max(5, int(f.split("=", 1)[1]))
+                except ValueError:
+                    pass
+        watch_folder(args[1:] or None, interval=interval, fetch_if_missing=want_fetch, mux=want_mux,
+                     background="--background" in flags)
 
-    elif action == "shift" and len(sys.argv) >= 4:
-        spath = sys.argv[2]
-        offset = float(sys.argv[3])
-        outp = sys.argv[4] if len(sys.argv) > 4 else None
-        res = shift_subtitle_timestamps(spath, offset, outp)
-        print(json.dumps(res, indent=2, ensure_ascii=False))
+    elif action == "install-autostart":
+        print(json.dumps(install_autostart(args[1:] or None, mux=want_mux), indent=2, ensure_ascii=False, default=str))
 
-    elif action == "sync" and len(sys.argv) >= 4:
-        vpath = sys.argv[2]
-        spath = sys.argv[3]
-        outp = sys.argv[4] if len(sys.argv) > 4 else None
-        res = sync_subtitle_with_alass(vpath, spath, outp)
-        print(json.dumps(res, indent=2, ensure_ascii=False))
+    elif action == "uninstall-autostart":
+        print(json.dumps(uninstall_autostart(), indent=2, ensure_ascii=False, default=str))
 
-    elif action == "sync-all" and len(sys.argv) >= 4:
-        vpath = sys.argv[2]
-        subs = [s.strip() for s in sys.argv[3].split("|") if s.strip()]
-        res = sync_all_and_mux(vpath, subs, mux_into_mkv=True)
-        print(json.dumps(res, indent=2, ensure_ascii=False))
+    elif action == "watch-status":
+        st = _send_watch_command("status")
+        print(json.dumps(st or {"running": False, "message": "المراقب غير شغال"}, indent=2, ensure_ascii=False, default=str))
 
-    elif action == "watch-and-sync" and len(sys.argv) >= 4:
-        vpath = sys.argv[2]
-        manifest = sys.argv[3]
-        res = watch_and_sync_video(vpath, manifest)
-        print(json.dumps(res, indent=2, ensure_ascii=False))
+    elif action == "watch-stop":
+        print(json.dumps(_send_watch_command("stop") or {"running": False}, indent=2, ensure_ascii=False))
 
-    elif action == "mux" and len(sys.argv) >= 4:
-        vpath = sys.argv[2]
-        spath = sys.argv[3]
-        outp = sys.argv[4] if len(sys.argv) > 4 else None
-        res = mux_subtitle_into_video(vpath, spath, outp)
-        print(json.dumps(res, indent=2, ensure_ascii=False))
+    elif action == "search" and len(args) >= 2:
+        q = args[1]
+        imdb = args[2] if len(args) > 2 and args[2] != "none" else None
+        lng = args[3] if len(args) > 3 else "ar"
+        rel = args[4] if len(args) > 4 else None
+        print(json.dumps(search_all_subtitles(q, imdb_id=imdb, lang=lng, release_type=rel), indent=2, ensure_ascii=False, default=str))
+
+    elif action == "smart-fetch" and len(args) >= 2:
+        q = args[1]
+        imdb = args[2] if len(args) > 2 and args[2] != "none" else None
+        out_d = args[3] if len(args) > 3 and args[3] != "none" else None
+        v_fn = args[4] if len(args) > 4 and args[4] != "none" else None
+        rel = args[5] if len(args) > 5 and args[5] != "none" else None
+        print(json.dumps(smart_fetch_subtitles(q, imdb_id=imdb, output_dir=out_d, video_filename=v_fn, release_type=rel), indent=2, ensure_ascii=False, default=str))
+
+    elif action == "check-embedded" and len(args) >= 2:
+        print(json.dumps(check_embedded_arabic_sub(args[1]), indent=2, ensure_ascii=False, default=str))
+
+    elif action == "compare" and len(args) >= 3:
+        fix = "--fix" in flags or (len(args) > 3 and args[3] in ["-f", "true", "fix"])
+        print(json.dumps(compare_embedded_vs_external_sub(args[1], args[2], auto_fix=fix), indent=2, ensure_ascii=False, default=str))
+
+    elif action == "shift" and len(args) >= 3:
+        outp = args[3] if len(args) > 3 else None
+        print(json.dumps(shift_subtitle_timestamps(args[1], float(args[2]), outp), indent=2, ensure_ascii=False, default=str))
+
+    elif action == "sync" and len(args) >= 3:
+        outp = args[3] if len(args) > 3 else None
+        print(json.dumps(sync_subtitle_with_alass(args[1], args[2], outp), indent=2, ensure_ascii=False, default=str))
+
+    elif action == "sync-all" and len(args) >= 3:
+        subs = [s.strip() for s in args[2].split("|") if s.strip()]
+        print(json.dumps(sync_all_and_mux(args[1], subs, mux_into_mkv=True), indent=2, ensure_ascii=False, default=str))
+
+    elif action == "watch-and-sync" and len(args) >= 3:
+        print(json.dumps(watch_and_sync_video(args[1], args[2]), indent=2, ensure_ascii=False, default=str))
+
+    elif action == "mux" and len(args) >= 3:
+        outp = args[3] if len(args) > 3 else None
+        print(json.dumps(mux_subtitle_into_video(args[1], args[2], outp), indent=2, ensure_ascii=False, default=str))
+
+    else:
+        print(f"أمر غير معروف أو ناقص: {' '.join(argv)}")
+        sys.exit(1)
